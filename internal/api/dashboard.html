@@ -1,0 +1,1049 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>COOU Distributed Task Scheduler</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+/* ---------------------------------------------------------------------------
+   Design tokens taken from coou.edu.ng, which publishes them on :root.
+   The names are kept identical so the lineage is obvious.
+   --------------------------------------------------------------------------- */
+:root{
+  --coou-primary:#00592E;
+  --coou-primary-dark:#003a1e;
+  --coou-gold:#D4AF37;
+  --coou-gold-light:#f7e8a9;
+  --coou-text:#2c3e35;
+  --coou-gray:#f5f7f6;
+
+  --ink:var(--coou-text);
+  --muted:#5f7268;
+  --faint:#8a9a92;
+  --line:#e2ece7;
+  --line-soft:#eef3f1;
+  --panel:#ffffff;
+  --tint:#f0f6f3;
+
+  --pending:#8a9a92;
+  --dispatched:var(--coou-gold-light);
+  --dispatched-ink:#7a5f12;
+  --running:var(--coou-gold);
+  --completed:var(--coou-primary);
+  --failed:#b3261e;
+
+  --sans:'Plus Jakarta Sans',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;
+  --mono:ui-monospace,'Cascadia Mono',Consolas,'DejaVu Sans Mono',monospace;
+  --shadow:0 1px 2px rgba(0,60,30,.05),0 8px 24px -12px rgba(0,60,30,.18);
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--coou-gray);color:var(--ink);font-family:var(--sans);font-size:14px;line-height:1.5}
+h1,h2,h3{margin:0;font-weight:700;letter-spacing:-.01em}
+button,select,input{font:inherit;color:inherit}
+a{color:var(--coou-primary)}
+
+/* --- header ---------------------------------------------------------------- */
+.topbar{background:var(--coou-primary-dark);color:#cfe3d8;font-size:11.5px;padding:6px 24px;
+        display:flex;justify-content:space-between;letter-spacing:.03em}
+header{background:var(--coou-primary);color:#fff;padding:14px 24px;display:flex;
+       flex-wrap:wrap;gap:18px;align-items:center;justify-content:space-between}
+.brand{display:flex;align-items:center;gap:14px;min-width:0}
+.crest{width:46px;height:46px;flex:none;border-radius:50%;background:#fff;display:grid;place-items:center;
+       overflow:hidden;box-shadow:0 0 0 2px var(--coou-gold)}
+.crest img{width:100%;height:100%;object-fit:contain;padding:3px}
+.brand h1{font-size:16.5px;color:#fff;line-height:1.25}
+.brand p{margin:2px 0 0;font-size:11.5px;color:#b9d6c6;letter-spacing:.02em}
+.controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.pill{border-radius:50px;border:1px solid rgba(255,255,255,.28);background:rgba(255,255,255,.10);
+      color:#fff;padding:8px 16px;font-size:12.5px;font-weight:600;display:inline-flex;
+      align-items:center;gap:8px;cursor:pointer;transition:background .15s}
+.pill:hover{background:rgba(255,255,255,.2)}
+.pill.static{cursor:default;font-family:var(--mono);font-weight:500;font-size:11.5px}
+.pill.static b{color:var(--coou-gold-light);font-weight:700}
+select.pill{appearance:none;padding-right:32px;
+  background-image:url("data:image/svg+xml;charset=utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%23fff' stroke-width='1.6' fill='none' stroke-linecap='round'/%3E%3C/svg%3E");
+  background-repeat:no-repeat;background-position:right 14px center}
+select.pill option{color:var(--ink)}
+
+/* --- layout ---------------------------------------------------------------- */
+main{max-width:1560px;margin:0 auto;padding:22px 24px 40px;display:grid;gap:20px}
+.split{display:grid;grid-template-columns:minmax(0,1fr) 430px;gap:20px;align-items:start}
+@media (max-width:1180px){.split{grid-template-columns:minmax(0,1fr)}}
+.col{display:grid;gap:20px;min-width:0}
+section{background:var(--panel);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow);overflow:hidden}
+section > h2{font-size:11.5px;text-transform:uppercase;letter-spacing:.09em;color:var(--muted);
+             padding:13px 18px;border-bottom:1px solid var(--line-soft);font-weight:700;
+             display:flex;justify-content:space-between;align-items:center;gap:12px}
+section > h2 .hint{text-transform:none;letter-spacing:0;font-weight:500;color:var(--faint);font-size:11.5px}
+.pad{padding:18px}
+
+/* --- pipeline -------------------------------------------------------------- */
+.pipe{display:flex;align-items:stretch;gap:0;overflow-x:auto;padding:20px 18px}
+.stage{flex:1;min-width:132px;border:1px solid var(--line);border-radius:12px;padding:12px 13px;
+       background:var(--panel);cursor:pointer;transition:.15s;position:relative}
+.stage:hover{border-color:var(--coou-primary);background:var(--tint)}
+.stage.hot{border-color:var(--coou-gold);background:#fffdf4;box-shadow:0 0 0 3px rgba(212,175,55,.16)}
+.stage .k{font-size:10.5px;text-transform:uppercase;letter-spacing:.07em;color:var(--faint);font-weight:700}
+.stage .v{font-size:13.5px;font-weight:700;margin-top:3px}
+.stage .n{font-family:var(--mono);font-size:11.5px;color:var(--muted);margin-top:5px}
+.arrow{flex:none;width:34px;display:grid;place-items:center;color:var(--faint)}
+.arrow svg{width:20px;height:12px}
+
+/* --- workers --------------------------------------------------------------- */
+.workers{display:grid;grid-template-columns:repeat(auto-fill,minmax(215px,1fr));gap:13px}
+.worker{border:1px solid var(--line);border-radius:12px;padding:13px 14px;background:var(--panel);transition:.2s}
+.worker.busy{border-color:var(--coou-gold);background:#fffdf5}
+.worker .wid{font-family:var(--mono);font-weight:700;font-size:13px;display:flex;align-items:center;gap:8px}
+.slots{display:flex;gap:4px;margin-left:auto}
+.slot{width:9px;height:9px;border-radius:50%;border:1.5px solid #cddcd4;background:transparent}
+.slot.filled{background:var(--coou-gold);border-color:var(--coou-gold)}
+.worker .row{display:flex;justify-content:space-between;margin-top:8px;font-size:11.5px;color:var(--muted)}
+.worker .row b{font-family:var(--mono);color:var(--ink);font-weight:600}
+.worker .now{font-family:var(--mono);font-size:11px;color:var(--coou-primary)}
+
+/* --- tasks ----------------------------------------------------------------- */
+.counts{display:flex;gap:8px;flex-wrap:wrap;padding:14px 18px;border-bottom:1px solid var(--line-soft)}
+.count{border:1px solid var(--line);border-radius:50px;padding:4px 13px;font-size:11.5px;color:var(--muted)}
+.count b{color:var(--ink);font-family:var(--mono)}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:9px 18px;border-bottom:1px solid var(--line-soft);vertical-align:top}
+th{font-size:10.5px;text-transform:uppercase;letter-spacing:.07em;color:var(--faint);font-weight:700}
+tbody tr.task{cursor:pointer}
+tbody tr.task:hover{background:var(--tint)}
+td.id,td.w{font-family:var(--mono);font-size:12px}
+td.res{color:var(--muted);font-size:12px}
+.badge{display:inline-block;padding:2.5px 10px;border-radius:50px;font-size:10.5px;font-weight:700;
+       letter-spacing:.04em;color:#fff}
+.PENDING{background:var(--pending)}
+.DISPATCHED{background:var(--dispatched);color:var(--dispatched-ink)}
+.RUNNING{background:var(--running);color:#4a3908}
+.COMPLETED{background:var(--completed)}
+.FAILED{background:var(--failed)}
+.del{background:none;border:none;color:var(--faint);cursor:pointer;padding:0 4px;font-size:13px}
+.del:hover{color:var(--failed)}
+tr.trail td{background:var(--tint);padding:4px 18px 16px}
+.timeline{border-left:2px solid var(--line);margin-left:5px;padding-left:15px}
+.ev{display:grid;grid-template-columns:112px 1fr;gap:12px;padding:5px 0;font-size:12px}
+.ev .when{color:var(--faint);font-family:var(--mono)}
+.ev b{font-family:var(--mono)}
+.ev .detail{color:var(--muted)}
+.trail h3{font-size:10.5px;letter-spacing:.07em;color:var(--muted);text-transform:uppercase;margin:12px 0 8px}
+.empty{padding:22px 18px;color:var(--faint)}
+
+/* --- submit form ----------------------------------------------------------- */
+form.submit{display:flex;flex-wrap:wrap;gap:9px;align-items:center}
+form.submit input{border:1px solid var(--line);border-radius:9px;padding:9px 12px;background:var(--panel)}
+form.submit input:focus{outline:2px solid var(--coou-primary);outline-offset:-1px}
+input[name=name]{width:170px}input[name=payload]{flex:1;min-width:180px}input[name=priority]{width:96px}
+.btn{border-radius:50px;padding:9px 20px;font-size:13px;font-weight:600;cursor:pointer;border:1px solid transparent;transition:.15s}
+.btn.primary{background:var(--coou-primary);color:#fff}
+.btn.primary:hover{background:var(--coou-primary-dark)}
+.btn.ghost{background:var(--panel);border-color:var(--line);color:var(--ink)}
+.btn.ghost:hover{border-color:var(--coou-primary);color:var(--coou-primary)}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+
+/* --- learn panel ----------------------------------------------------------- */
+.tabs{display:flex;border-bottom:1px solid var(--line-soft);background:var(--tint)}
+.tab{flex:1;background:none;border:none;padding:13px 6px;font-size:12px;font-weight:700;color:var(--muted);
+     cursor:pointer;border-bottom:2.5px solid transparent;letter-spacing:.03em}
+.tab[aria-selected=true]{color:var(--coou-primary);border-bottom-color:var(--coou-primary);background:var(--panel)}
+.tabpane{display:none;padding:18px}
+.tabpane[data-open=true]{display:block}
+.progress{display:flex;align-items:center;gap:9px;margin-bottom:14px;font-size:12px;color:var(--muted)}
+.bar{flex:1;height:6px;border-radius:50px;background:var(--line);overflow:hidden}
+.bar span{display:block;height:100%;background:var(--coou-primary);transition:width .4s}
+.exp{border:1px solid var(--line);border-radius:11px;margin-bottom:9px;overflow:hidden}
+.exp > button{width:100%;display:flex;gap:11px;align-items:center;background:var(--panel);border:none;
+      padding:12px 14px;cursor:pointer;text-align:left}
+.exp > button:hover{background:var(--tint)}
+.exp .no{width:23px;height:23px;flex:none;border-radius:50%;background:var(--tint);color:var(--muted);
+     display:grid;place-items:center;font-size:11.5px;font-weight:700;border:1px solid var(--line)}
+.exp.done .no{background:var(--coou-primary);color:#fff;border-color:var(--coou-primary)}
+.exp .t{display:block;font-weight:700;font-size:13px;line-height:1.35}
+.exp .s{display:block;font-size:11.5px;color:var(--muted);margin-top:2px}
+.exp .body{display:none;padding:0 14px 15px;border-top:1px solid var(--line-soft)}
+.exp[data-open=true] .body{display:block}
+.q{background:var(--tint);border-radius:9px;padding:12px 13px;margin:13px 0;font-size:12.5px}
+.q .ask{font-weight:700;margin-bottom:9px}
+.opt{display:flex;gap:9px;align-items:flex-start;padding:6px 0;cursor:pointer;font-size:12.5px}
+.opt input{margin:3px 0 0;accent-color:var(--coou-primary)}
+.result{border-radius:9px;padding:13px;font-size:12.5px;margin-top:12px;border:1px solid var(--line)}
+.result.right{background:#f1f8f3;border-color:#bfdfcb}
+.result.wrong{background:#fff8e8;border-color:var(--coou-gold-light)}
+.result h4{margin:0 0 8px;font-size:12px;text-transform:uppercase;letter-spacing:.06em}
+.result.right h4{color:var(--coou-primary)}
+.result.wrong h4{color:var(--dispatched-ink)}
+.measure{font-family:var(--mono);font-size:10.5px;line-height:1.6;background:var(--panel);border:1px solid var(--line);
+         border-radius:7px;padding:10px 12px;margin:9px 0;white-space:pre;overflow-x:auto}
+.why{color:var(--ink)}
+.why em{color:var(--muted);font-style:normal}
+.running-note{font-size:12px;color:var(--muted);margin-top:11px;display:flex;align-items:center;gap:9px}
+.spin{width:13px;height:13px;border:2px solid var(--line);border-top-color:var(--coou-primary);
+      border-radius:50%;animation:sp .8s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
+
+/* --- concepts -------------------------------------------------------------- */
+.concept{border-bottom:1px solid var(--line-soft)}
+.concept:last-child{border-bottom:none}
+.concept > button{width:100%;background:none;border:none;padding:12px 2px;text-align:left;cursor:pointer;
+      font-weight:700;font-size:12.5px;display:flex;justify-content:space-between;gap:10px}
+.concept > button:hover{color:var(--coou-primary)}
+.concept .c{display:none;padding:0 2px 14px;font-size:12.5px;color:var(--ink)}
+.concept[data-open=true] .c{display:block}
+.concept .c p{margin:0 0 9px}
+.concept .c code{font-family:var(--mono);font-size:11.5px;background:var(--tint);padding:1px 5px;border-radius:4px}
+.chev{color:var(--faint);font-weight:400}
+
+/* --- activity feed --------------------------------------------------------- */
+.feed{max-height:560px;overflow-y:auto;margin:-4px 0}
+.line{display:grid;grid-template-columns:66px 1fr;gap:10px;padding:7px 0;border-bottom:1px solid var(--line-soft);font-size:12px}
+.line:last-child{border-bottom:none}
+.line .t{font-family:var(--mono);color:var(--faint);font-size:11px}
+.line b{font-family:var(--mono);font-weight:600}
+.line .tag{font-size:10px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--faint)}
+footer{text-align:center;color:var(--faint);font-size:11.5px;padding:0 24px 30px}
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <span>CHUKWUEMEKA ODUMEGWU OJUKWU UNIVERSITY &nbsp;·&nbsp; ANAMBRA STATE, NIGERIA</span>
+  <span>FINAL YEAR PROJECT &nbsp;·&nbsp; PHASE 1</span>
+</div>
+
+<header>
+  <div class="brand">
+    <div class="crest" id="crest">
+      <svg viewBox="0 0 44 44" width="34" height="34" aria-label="COOU">
+        <circle cx="22" cy="22" r="21" fill="#00592E"/>
+        <circle cx="22" cy="22" r="17.5" fill="none" stroke="#D4AF37" stroke-width="1.6"/>
+        <text x="22" y="27" text-anchor="middle" fill="#fff" font-family="Plus Jakarta Sans, sans-serif"
+              font-size="12.5" font-weight="800" letter-spacing="-.5">COOU</text>
+      </svg>
+    </div>
+    <div>
+      <h1>Distributed Task Scheduler</h1>
+      <p>Department of Computer Science &nbsp;·&nbsp; interactive teaching build</p>
+    </div>
+  </div>
+  <div class="controls">
+    <span class="pill static" id="store">store <b>—</b></span>
+    <select class="pill" id="algo" title="The scheduling algorithm in force right now"></select>
+    <button class="pill" id="tour">Start here</button>
+  </div>
+</header>
+
+<main>
+  <section>
+    <h2>How a task travels through the system
+        <span class="hint">live — click any stage to read what it does</span></h2>
+    <div class="pipe" id="pipe"></div>
+  </section>
+
+  <div class="split">
+    <div class="col">
+      <section>
+        <h2>Submit work <span class="hint">a payload starting with “fail” fails on purpose</span></h2>
+        <div class="pad">
+          <form class="submit" id="submit">
+            <input name="name" placeholder="task name" value="demo-task" required>
+            <input name="payload" placeholder="payload" value="hello world">
+            <input name="priority" type="number" value="1" min="0" max="9" title="higher = more urgent">
+            <button class="btn primary" type="submit">Submit one</button>
+            <button class="btn ghost" type="button" id="burst">Submit 12</button>
+            <button class="btn ghost" type="button" id="clear">Clear finished</button>
+          </form>
+        </div>
+      </section>
+
+      <section>
+        <h2>Worker pool <span class="hint">each worker holds one running task plus one queued</span></h2>
+        <div class="pad"><div class="workers" id="workers"></div></div>
+      </section>
+
+      <section>
+        <h2>Tasks <span class="hint">click a row for its full audit trail</span></h2>
+        <div class="counts" id="counts"></div>
+        <table>
+          <thead><tr><th>ID</th><th>Name</th><th>Pri</th><th>State</th><th>Worker</th>
+                     <th>Algorithm</th><th>Result</th><th></th></tr></thead>
+          <tbody id="tasks"></tbody>
+        </table>
+        <div class="empty" id="empty">No tasks yet — submit one above, or open the Lab and run Experiment 1.</div>
+      </section>
+    </div>
+
+    <div class="col">
+      <section>
+        <div class="tabs" role="tablist">
+          <button class="tab" role="tab" aria-selected="true" data-tab="lab">Lab</button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="concepts">Concepts</button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="activity">Activity</button>
+        </div>
+
+        <div class="tabpane" data-pane="lab" data-open="true">
+          <div class="progress">
+            <span id="progtext">0 of 7 done</span>
+            <span class="bar"><span id="progbar" style="width:0"></span></span>
+          </div>
+          <div id="experiments"></div>
+        </div>
+
+        <div class="tabpane" data-pane="concepts">
+          <div id="concepts"></div>
+        </div>
+
+        <div class="tabpane" data-pane="activity">
+          <p style="margin:0 0 10px;font-size:12px;color:var(--muted)">
+            Every scheduling decision, in plain English, as it happens.</p>
+          <div class="feed" id="feed"></div>
+        </div>
+      </section>
+    </div>
+  </div>
+</main>
+
+<footer>
+  Chukwuemeka Odumegwu Ojukwu University · Distributed Task Scheduler ·
+  Phase 1: one coordinator, three algorithms, a pluggable state store.
+</footer>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+async function api(method, path, body) {
+  const opt = { method, headers: { 'Content-Type': 'application/json' } };
+  if (body !== undefined) opt.body = JSON.stringify(body);
+  const res = await fetch(path, opt);
+  if (res.status === 204) return null;
+  return res.json();
+}
+
+/* ===========================================================================
+   Live state
+   =========================================================================== */
+const S = { tasks: [], workers: [], algo: '-', store: '-', prev: new Map(), open: new Set(), trails: {} };
+
+/* ---- the pipeline --------------------------------------------------------- */
+const STAGES = [
+  { k: 'client',    t: 'Client',        c: 'client',
+    n: () => 'POST /tasks' },
+  { k: 'api',       t: 'API Gateway',   c: 'api',
+    n: () => `${S.tasks.length} accepted` },
+  { k: 'queue',     t: 'Queue',         c: 'queue',
+    n: () => `${count('PENDING')} waiting`, hot: () => count('PENDING') > 0 },
+  { k: 'scheduler', t: 'Scheduler',     c: 'algorithms',
+    n: () => S.algo, hot: () => count('DISPATCHED') > 0 },
+  { k: 'workers',   t: 'Worker pool',   c: 'workers',
+    n: () => `${S.workers.filter(w => w.busy).length} of ${S.workers.length} busy`,
+    hot: () => S.workers.some(w => w.busy) },
+  { k: 'store',     t: 'State store',   c: 'store',
+    n: () => S.store.split(' ')[0] },
+];
+const count = st => S.tasks.filter(t => t.state === st).length;
+
+function renderPipe() {
+  const arrow = `<div class="arrow"><svg viewBox="0 0 20 12"><path d="M0 6h17M12 1l5 5-5 5"
+    fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></div>`;
+  $('pipe').innerHTML = STAGES.map((s, i) => `
+    ${i ? arrow : ''}
+    <div class="stage${s.hot && s.hot() ? ' hot' : ''}" onclick="openConcept('${s.c}')">
+      <div class="k">step ${i + 1}</div>
+      <div class="v">${s.t}</div>
+      <div class="n">${esc(s.n())}</div>
+    </div>`).join('');
+}
+
+/* ---- workers -------------------------------------------------------------- */
+function renderWorkers() {
+  $('workers').innerHTML = S.workers.map(w => {
+    const slots = Array.from({ length: w.capacity || 2 },
+      (_, i) => `<span class="slot${i < w.load ? ' filled' : ''}"></span>`).join('');
+    return `<div class="worker${w.busy ? ' busy' : ''}">
+      <div class="wid">${w.id}<span class="slots" title="${w.load} of ${w.capacity} slots used">${slots}</span></div>
+      <div class="row"><span>${w.busy ? 'running' : 'idle'}</span>
+        <span class="now">${w.current || '—'}</span></div>
+      <div class="row"><span>in flight</span><b>${w.load} / ${w.capacity}</b></div>
+      <div class="row"><span>finished</span><b>${w.completed}</b></div>
+    </div>`;
+  }).join('');
+}
+
+/* ---- tasks ---------------------------------------------------------------- */
+function renderTasks() {
+  $('empty').style.display = S.tasks.length ? 'none' : 'block';
+  $('counts').innerHTML = ['PENDING','DISPATCHED','RUNNING','COMPLETED','FAILED']
+    .map(s => `<span class="count">${s} <b>${count(s)}</b></span>`)
+    .concat(`<span class="count">TOTAL <b>${S.tasks.length}</b></span>`).join('');
+
+  $('tasks').innerHTML = S.tasks.slice().reverse().slice(0, 60).map(t => `
+    <tr class="task" onclick="toggleTrail('${t.id}')">
+      <td class="id">${S.open.has(t.id) ? '▾' : '▸'} ${t.id}</td>
+      <td>${esc(t.name)}</td>
+      <td>${t.priority}</td>
+      <td><span class="badge ${t.state}">${t.state}</span></td>
+      <td class="w">${t.worker_id || '—'}</td>
+      <td class="w">${t.algorithm || '—'}</td>
+      <td class="res">${esc(t.result || t.error || '')}</td>
+      <td><button class="del" title="DELETE /tasks/${t.id}"
+            onclick="event.stopPropagation();del('${t.id}')">✕</button></td>
+    </tr>` + (S.open.has(t.id)
+      ? `<tr class="trail"><td colspan="8">${renderTrail(t.id)}</td></tr>` : '')).join('');
+}
+
+function fmtTime(iso) {
+  const d = new Date(iso);
+  return d.toLocaleTimeString([], { hour12: false }) + '.' + String(d.getMilliseconds()).padStart(3, '0');
+}
+
+function renderTrail(id) {
+  const evs = S.trails[id] || [];
+  if (!evs.length) return '<div class="timeline">loading…</div>';
+  return `<h3>Audit trail — ${evs.length} transition${evs.length === 1 ? '' : 's'} read back from the state store</h3>
+    <div class="timeline">` + evs.map(e => `
+      <div class="ev"><span class="when">${fmtTime(e.at)}</span>
+      <span><b>${esc(e.from_state || '(new)')} → ${esc(e.to_state)}</b>${
+        e.worker_id ? ' on ' + esc(e.worker_id) : ''}${e.algorithm ? ' via ' + esc(e.algorithm) : ''}
+        ${e.detail ? `<div class="detail">${esc(e.detail)}</div>` : ''}</span></div>`).join('') + '</div>';
+}
+
+async function toggleTrail(id) {
+  if (S.open.has(id)) { S.open.delete(id); delete S.trails[id]; }
+  else { S.open.add(id); S.trails[id] = await api('GET', `/tasks/${id}/events`) || []; }
+  renderTasks();
+}
+async function del(id) { await api('DELETE', '/tasks/' + id); S.open.delete(id); refresh(); }
+
+/* ---- narration ------------------------------------------------------------
+   The feed is derived by diffing successive polls, so it explains the real
+   decisions the coordinator made -- nothing here is scripted.              */
+const feed = [];
+function narrate(tag, html) {
+  feed.unshift({ t: new Date(), tag, html });
+  if (feed.length > 120) feed.pop();
+  $('feed').innerHTML = feed.map(f => `<div class="line">
+      <span class="t">${f.t.toLocaleTimeString([], { hour12: false })}</span>
+      <span><span class="tag">${f.tag}</span> ${f.html}</span></div>`).join('');
+}
+
+function why(t) {
+  switch (t.algorithm) {
+    case 'roundrobin':  return `round-robin: it was <b>${t.worker_id}</b>'s turn in the rotation`;
+    case 'leastloaded': return `least-loaded: <b>${t.worker_id}</b> held the fewest tasks`;
+    case 'priority':    return `priority: nothing waiting outranked p=${t.priority}`;
+    default:            return `sent to <b>${t.worker_id}</b>`;
+  }
+}
+
+function diff(tasks) {
+  for (const t of tasks) {
+    const was = S.prev.get(t.id);
+    if (!was) {
+      if (S.prev.size) narrate('submitted', `<b>${t.id}</b> “${esc(t.name)}” priority ${t.priority} joined the queue`);
+    } else if (was !== t.state) {
+      if (t.state === 'DISPATCHED') narrate('dispatched', `<b>${t.id}</b> → ${why(t)}`);
+      else if (t.state === 'RUNNING') narrate('started', `<b>${t.worker_id}</b> started <b>${t.id}</b>`);
+      else if (t.state === 'COMPLETED') narrate('completed', `<b>${t.id}</b> finished on ${t.worker_id} — ${esc(t.result)}`);
+      else if (t.state === 'FAILED') narrate('failed', `<b>${t.id}</b> failed on ${t.worker_id} — ${esc(t.error)}`);
+      else if (t.state === 'PENDING') narrate('requeued', `<b>${t.id}</b> went back to the queue`);
+    }
+  }
+  const now = new Map(tasks.map(t => [t.id, t.state]));
+  for (const id of S.prev.keys()) if (!now.has(id)) narrate('deleted', `<b>${id}</b> was deleted`);
+  S.prev = now;
+}
+
+/* ---- polling -------------------------------------------------------------- */
+let polling = true;
+async function refresh() {
+  if (!polling) return;
+  try {
+    const [tasks, workers] = await Promise.all([api('GET', '/tasks'), api('GET', '/workers')]);
+    S.tasks = tasks || []; S.workers = workers || [];
+    diff(S.tasks);
+    await Promise.all([...S.open].map(async id => { S.trails[id] = await api('GET', `/tasks/${id}/events`) || []; }));
+    renderPipe(); renderWorkers(); renderTasks();
+  } catch (e) { /* coordinator not reachable; the next tick retries */ }
+}
+
+/* ---- controls ------------------------------------------------------------- */
+$('submit').addEventListener('submit', async e => {
+  e.preventDefault();
+  const f = e.target;
+  await api('POST', '/tasks', { name: f.name.value, payload: f.payload.value, priority: +f.priority.value });
+  refresh();
+});
+$('burst').addEventListener('click', async () => {
+  await Promise.all(Array.from({ length: 12 }, (_, i) => api('POST', '/tasks', {
+    name: i === 6 ? 'doomed-task' : `batch-job-${i + 1}`,
+    payload: i === 6 ? 'fail on purpose' : `record #${i + 1}`,
+    priority: i % 4,
+  })));
+  refresh();
+});
+$('clear').addEventListener('click', async () => {
+  const done = S.tasks.filter(t => t.state === 'COMPLETED' || t.state === 'FAILED');
+  for (const t of done) await api('DELETE', '/tasks/' + t.id);
+  refresh();
+});
+$('algo').addEventListener('change', async e => {
+  await api('POST', '/algorithm', { algorithm: e.target.value });
+  S.algo = e.target.value;
+  narrate('algorithm', `switched to <b>${esc(e.target.value)}</b> — every decision from now on uses it`);
+  renderPipe();
+});
+$('tour').addEventListener('click', () => { showTab('lab'); openExp(0); $('experiments').scrollIntoView({ behavior: 'smooth' }); });
+
+function showTab(name) {
+  document.querySelectorAll('.tab').forEach(b => b.setAttribute('aria-selected', b.dataset.tab === name));
+  document.querySelectorAll('.tabpane').forEach(p => p.dataset.open = (p.dataset.pane === name));
+}
+document.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () => showTab(b.dataset.tab)));
+
+/* ===========================================================================
+   Concepts — the reference half of the teaching layer
+   =========================================================================== */
+const CONCEPTS = [
+  { id:'client', t:'1. The client', c:`
+    <p>Anything that can make an HTTP request: the form above, <code>curl</code>, another program.
+    The client's only job is to describe the work and hand it over. It does not choose a worker,
+    does not wait for the result, and does not need to know how many workers exist.</p>
+    <p>That separation is what makes the system distributed rather than a queue inside one program.</p>` },
+
+  { id:'api', t:'2. The API gateway', c:`
+    <p>One HTTP entry point, so every client speaks the same language. Four endpoints do the real work:
+    <code>POST /tasks</code>, <code>GET /tasks/{id}/status</code>, <code>GET /tasks/{id}/result</code>,
+    <code>DELETE /tasks/{id}</code>.</p>
+    <p>Submitting returns immediately with an id. The task has not run yet — it has only been
+    <em>accepted</em>. Everything after that is asynchronous, which is why a status endpoint has to exist.</p>` },
+
+  { id:'task', t:'3. What a task is', c:`
+    <p>A name, a payload, and a priority. In this build the "work" is a simulated computation that takes
+    400–1600 ms; in a real system it would be a video to transcode or a report to generate. Nothing else
+    in the design changes if you swap in real work.</p>
+    <p>A payload beginning with <code>fail</code> fails deliberately, so the failure path is demonstrable.</p>` },
+
+  { id:'states', t:'4. The five states', c:`
+    <p><span class="badge PENDING">PENDING</span> accepted, waiting in the coordinator's queue.<br>
+       <span class="badge DISPATCHED">DISPATCHED</span> assigned to a worker, queued behind its current task.<br>
+       <span class="badge RUNNING">RUNNING</span> a worker is executing it.<br>
+       <span class="badge COMPLETED">COMPLETED</span> finished; a result exists.<br>
+       <span class="badge FAILED">FAILED</span> finished; an error exists.</p>
+    <p>COMPLETED and FAILED are <em>terminal</em> — no further transition is possible. The distinction
+    matters: only non-terminal tasks count as load on a worker.</p>` },
+
+  { id:'queue', t:'5. The queue, and why it exists', c:`
+    <p>PENDING tasks sit in the coordinator, not in a worker. That is a deliberate design choice, and
+    Experiment 5 measures it: with 3 workers holding 2 tasks each, submitting 20 tasks leaves about 14
+    waiting here.</p>
+    <p>Why not push all 20 to the workers immediately? Because a task in a worker's inbox can no longer be
+    reordered by priority, or redirected to a worker that became free. Keeping the backlog central is what
+    keeps the scheduler in control of it.</p>` },
+
+  { id:'dispatch', t:'6. The scheduling decision', c:`
+    <p>Every 25 ms the coordinator asks one question: <em>is there a pending task, and a worker with room
+    for it?</em> A decision has two halves — <b>which task</b> runs next, and <b>which worker</b> runs it.</p>
+    <p>The task is claimed (PENDING → DISPATCHED) before it is handed over, so two passes of the loop can
+    never assign the same task twice. That claim is a single atomic update in the state store.</p>` },
+
+  { id:'algorithms', t:'7. The three algorithms', c:`
+    <p><b>Round-robin</b> — oldest task first, workers in strict rotation: task <em>N</em> goes to worker
+    <em>N mod 3</em>. Perfectly fair by construction. If that worker is full it <em>waits</em> rather than
+    skipping, which is exactly why fairness is guaranteed and also why it can stall behind a slow worker.</p>
+    <p><b>Priority</b> — the highest priority value waiting wins; ties keep submission order. It reorders
+    the queue, and only the queue: work already handed to a worker cannot be taken back.</p>
+    <p><b>Least-loaded</b> — oldest task first, sent to whichever worker holds the fewest tasks. It never
+    stalls while a worker is idle, but it makes no fairness promise at all.</p>
+    <p>No algorithm is "best". Experiments 2–4 measure the trade-off directly.</p>` },
+
+  { id:'workers', t:'8. Workers and capacity', c:`
+    <p>Each worker holds at most <b>two</b> tasks: one running, one queued behind it. The dots on each
+    worker card are those two slots.</p>
+    <p>Capacity is what creates <em>backpressure</em>. When every slot is full the scheduler simply does not
+    dispatch, and the queue grows in the coordinator instead. A system with no capacity limit looks faster
+    and behaves worse — it loses the ability to reprioritise or rebalance anything.</p>
+    <p>In this phase workers are goroutines inside the coordinator. Phase 2 makes them separate programs
+    reading from a message broker; nothing in the scheduling logic changes when that happens.</p>` },
+
+  { id:'store', t:'9. The state store', c:`
+    <p>Every state change is written to the store before it is acted on. With <code>-store memory</code>
+    that is a map guarded by a mutex — fast, and gone when the process stops. With
+    <code>-store postgres</code> it is three real tables, and the system survives being killed.</p>
+    <p>Both sit behind the same interface, which is why the scheduling code has no idea which one it is
+    using. That seam is where the Raft replicated state machine arrives in Phase 4.</p>` },
+
+  { id:'ledger', t:'10. The audit trail', c:`
+    <p>Click any task row to see it: one row per transition, in order, with the worker and the algorithm
+    that made the choice. It is append-only — never updated, never deleted.</p>
+    <p>It also outlives the task. Delete a task and its history remains, because a ledger that can be erased
+    by the thing it describes is not a ledger. In the PostgreSQL schema this is why
+    <code>task_events</code> deliberately carries no foreign key to <code>tasks</code>.</p>` },
+
+  { id:'failure', t:'11. Failure, and what Phase 1 does not do', c:`
+    <p>A failed task ends in FAILED with its reason recorded. It is <em>not</em> retried — Phase 1 has no
+    retry policy, and that is honest rather than accidental.</p>
+    <p>What is missing is failure detection: if a worker died mid-task, nothing would notice. The
+    <code>workers</code> table already carries <code>last_heartbeat</code>; Phase 3 is where a stale
+    heartbeat starts meaning "that worker is gone, put its work back in the queue". Restart recovery
+    (Experiment 7) is the same mechanism applied at start-up.</p>` },
+];
+
+function renderConcepts() {
+  $('concepts').innerHTML = CONCEPTS.map(c => `
+    <div class="concept" data-id="${c.id}">
+      <button onclick="toggleConcept('${c.id}')">${c.t}<span class="chev">＋</span></button>
+      <div class="c">${c.c}</div>
+    </div>`).join('');
+}
+function toggleConcept(id) {
+  const el = document.querySelector(`.concept[data-id="${id}"]`);
+  const open = el.dataset.open === 'true';
+  el.dataset.open = !open;
+  el.querySelector('.chev').textContent = open ? '＋' : '−';
+}
+function openConcept(id) {
+  showTab('concepts');
+  const el = document.querySelector(`.concept[data-id="${id}"]`);
+  if (el && el.dataset.open !== 'true') toggleConcept(id);
+  el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+/* ===========================================================================
+   The lab
+   =========================================================================== */
+let runSeq = 0, lastRR = null;
+const newTag = n => `e${n}r${++runSeq}`;
+const fetchTasks = async () => (await api('GET', '/tasks')) || [];
+const slotsTotal = () => S.workers.reduce((a, w) => a + (w.capacity || 2), 0);
+
+async function setAlgo(name) {
+  await api('POST', '/algorithm', { algorithm: name });
+  S.algo = name; $('algo').value = name; renderPipe();
+}
+async function submitOne(name, payload, priority) {
+  return api('POST', '/tasks', { name, payload, priority });
+}
+async function waitFor(tag, expected, timeoutMs = 90000) {
+  const t0 = Date.now();
+  for (;;) {
+    const all = (await fetchTasks()).filter(t => t.name.startsWith(tag + '-'));
+    const terminal = all.filter(t => t.state === 'COMPLETED' || t.state === 'FAILED');
+    if (all.length >= expected && terminal.length === all.length) return all;
+    if (Date.now() - t0 > timeoutMs) throw new Error('timed out waiting for the batch to finish');
+    await sleep(300);
+  }
+}
+// stateTimes reads the ledger and returns, for each task, the moment it
+// entered each state. Reconstructing the timeline after the fact is exact --
+// sampling it live would race with the dispatcher, which runs every 25 ms.
+async function stateTimes(tasks) {
+  const out = {};
+  for (const t of tasks) {
+    const evs = await api('GET', `/tasks/${t.id}/events`) || [];
+    const at = s => { const e = evs.find(e => e.to_state === s); return e ? new Date(e.at).getTime() : Infinity; };
+    out[t.id] = { PENDING: at('PENDING'), DISPATCHED: at('DISPATCHED'), RUNNING: at('RUNNING') };
+  }
+  return out;
+}
+
+const EXPERIMENTS = [
+{
+  n: 1, title: 'One task, five states', sub: 'the lifecycle, measured',
+  intro: `A task does not run when you submit it. It is accepted, queued, chosen, handed to a worker,
+          executed, and recorded. This submits exactly one task and reads the timestamp of every
+          transition back out of the state store.`,
+  ask: 'With the system otherwise idle, which state does a task spend the longest in?',
+  opts: () => ['PENDING — waiting in the queue',
+               'DISPATCHED — sitting at a worker, not yet started',
+               'RUNNING — actually executing'],
+  async run(ui) {
+    const tag = newTag(1);
+    ui.note('submitting one task…');
+    const t = await submitOne(tag + '-lifecycle', 'observe me', 1);
+    ui.note('waiting for it to finish…');
+    const [done] = await waitFor(tag, 1);
+    const evs = await api('GET', `/tasks/${t.id}/events`);
+    const at = s => { const e = evs.find(e => e.to_state === s); return e && new Date(e.at).getTime(); };
+    const c = at('PENDING'), d = at('DISPATCHED'), r = at('RUNNING');
+    const fin = new Date(evs[evs.length - 1].at).getTime();
+    const ms = { PENDING: d - c, DISPATCHED: r - d, RUNNING: fin - r };
+    const longest = Object.entries(ms).sort((a, b) => b[1] - a[1])[0][0];
+    return {
+      correctIndex: { PENDING: 0, DISPATCHED: 1, RUNNING: 2 }[longest],
+      measure:
+`task         ${done.id}
+worker       ${done.worker_id}  (${done.algorithm})
+PENDING      ${ms.PENDING} ms   in the queue
+DISPATCHED   ${ms.DISPATCHED} ms   at the worker
+RUNNING      ${ms.RUNNING} ms   executing
+final        ${done.state}`,
+      why: longest === 'RUNNING'
+        ? `<b>RUNNING</b> dominates, by a wide margin. Scheduling itself is nearly free — the decision took
+           ${ms.PENDING} ms. That is the normal picture for an <em>idle</em> system, and it is why queueing
+           delay only becomes interesting under load. Experiment 5 creates that load deliberately.`
+        : `<b>${longest}</b> won this time, because the pool was already busy when the task arrived. Waiting
+           in the queue is not wasted time — it is the scheduler refusing to overload a worker. Run this
+           again once the pool is idle and RUNNING will dominate instead.`,
+    };
+  },
+},
+{
+  n: 2, title: 'Round-robin is exactly fair', sub: 'fairness by construction',
+  intro: `Round-robin sends task <em>N</em> to worker <em>N mod pool-size</em>, always. If that worker is
+          full it waits for it rather than skipping ahead. This submits one identical task per worker slot
+          and counts where they landed.`,
+  ask: 'Under round-robin, how will an evenly divisible batch be spread across the workers?',
+  opts: () => ['Exactly equal — the same count on every worker',
+               'Roughly equal, but not exact',
+               'It depends on which worker happens to be free'],
+  async run(ui) {
+    const n = S.workers.length || 3, total = n * 4;
+    await setAlgo('roundrobin');
+    ui.note(`submitting ${total} identical tasks under round-robin…`);
+    await Promise.all(Array.from({ length: total }, (_, i) =>
+      submitOne(`${newTagFixed}-rr-${i + 1}`, 'record ' + (i + 1), 1)));
+    ui.note('waiting for the batch to drain…');
+    const all = await waitFor(newTagFixed, total);
+    const by = {}; all.forEach(t => by[t.worker_id] = (by[t.worker_id] || 0) + 1);
+    const counts = S.workers.map(w => by[w.id] || 0);
+    const even = counts.every(c => c === counts[0]);
+    lastRR = { counts, total };
+    return {
+      correctIndex: even ? 0 : 1,
+      measure: S.workers.map(w => `${w.id}   ${String(by[w.id] || 0).padStart(2)} tasks`).join('\n')
+             + `\n${'-'.repeat(26)}\ntotal      ${total}, ${even ? 'perfectly even' : 'uneven'}`,
+      why: even
+        ? `Exactly ${total / n} each — not approximately, exactly. The rotation is a counter, so fairness is
+           guaranteed rather than hoped for. The cost is hidden here: when its designated worker is full,
+           round-robin <em>waits</em> instead of using an idle one. Experiment 3 shows what that costs.`
+        : `The split came out uneven, which round-robin normally cannot do — it means tasks from an earlier
+           run were still occupying workers when this batch started. Clear the finished tasks and run it again.`,
+    };
+  },
+},
+{
+  n: 3, title: 'Least-loaded is not fair, on purpose', sub: 'utilisation over fairness',
+  intro: `Least-loaded sends each task to whichever worker currently holds the fewest. A worker that draws
+          short tasks frees up sooner, so it receives more of them. Same batch size as Experiment 2, so the
+          two are directly comparable.`,
+  ask: 'Under least-loaded, how will the same batch be spread?',
+  opts: () => ['Exactly equal, like round-robin',
+               'Uneven — whichever worker frees up first gets more',
+               'Everything on one worker'],
+  async run(ui) {
+    const n = S.workers.length || 3, total = n * 4;
+    await setAlgo('leastloaded');
+    ui.note(`submitting ${total} identical tasks under least-loaded…`);
+    await Promise.all(Array.from({ length: total }, (_, i) =>
+      submitOne(`${newTagFixed}-ll-${i + 1}`, 'record ' + (i + 1), 1)));
+    ui.note('waiting for the batch to drain…');
+    const all = await waitFor(newTagFixed, total);
+    const by = {}; all.forEach(t => by[t.worker_id] = (by[t.worker_id] || 0) + 1);
+    const counts = S.workers.map(w => by[w.id] || 0);
+    const even = counts.every(c => c === counts[0]);
+    const spread = Math.max(...counts) - Math.min(...counts);
+    return {
+      correctIndex: even ? 0 : (Math.max(...counts) === total ? 2 : 1),
+      measure: S.workers.map(w => `${w.id}   ${String(by[w.id] || 0).padStart(2)} tasks`).join('\n')
+        + `\n${'-'.repeat(26)}\nspread     ${spread} between busiest/quietest`
+        + (lastRR ? `\nround-robin  ${lastRR.counts.join(' / ')}\nleast-loaded ${counts.join(' / ')}` : ''),
+      why: `${even
+        ? `It happened to come out even this time — with identical, equally-fast tasks it can. `
+        : `A spread of ${spread}. `}Least-loaded optimises a different thing: it never leaves a worker idle
+        while work waits. Round-robin guarantees equal <em>counts</em>; least-loaded guarantees no
+        <em>idleness</em>. You cannot have both, and choosing between them is the entire job of a scheduling
+        algorithm. Run <code>SELECT * FROM v_algorithm_fairness;</code> in pgAdmin to see this measured
+        across every batch you have run.`,
+    };
+  },
+},
+{
+  n: 4, title: 'Priority reorders the queue — but only the queue', sub: 'what a scheduler cannot take back',
+  intro: `This submits 14 routine tasks at priority 0, lets the workers fill up, then submits one urgent
+          task at priority 9 — last. Afterwards it replays the ledger to work out which tasks were still
+          waiting at the instant the urgent one arrived, and whether it really did jump ahead of them.`,
+  ask: 'Of the routine tasks still queued when the urgent one arrives, how many start before it?',
+  opts: () => ['None — it goes straight to the front of the queue',
+               'About half — priority is only a hint',
+               'All of them — priority cannot jump a queue that already exists'],
+  async run(ui) {
+    await setAlgo('priority');
+    const tag = newTagFixed, lows = 14;
+    ui.note('submitting 14 routine tasks at priority 0…');
+    await Promise.all(Array.from({ length: lows }, (_, i) =>
+      submitOne(`${tag}-low-${i + 1}`, 'routine ' + (i + 1), 0)));
+
+    ui.note('letting the workers fill up, then submitting the urgent task…');
+    await sleep(900);
+    await submitOne(`${tag}-urgent`, 'urgent report', 9);
+
+    ui.note('waiting for all 15 to finish…');
+    const all = await waitFor(tag, lows + 1, 150000);
+    ui.note('replaying the ledger…');
+    const T = await stateTimes(all);
+
+    const urgent = all.find(t => t.name.endsWith('-urgent'));
+    const routine = all.filter(t => t.id !== urgent.id);
+    // Still queued at the moment the urgent task was accepted == dispatched
+    // only after that moment.
+    const queuedThen = routine.filter(t => T[t.id].DISPATCHED > T[urgent.id].PENDING);
+    const alreadyGone = routine.length - queuedThen.length;
+    const jumped = queuedThen.filter(t => T[t.id].DISPATCHED < T[urgent.id].DISPATCHED).length;
+
+    return {
+      correctIndex: jumped === 0 ? 0 : (jumped < queuedThen.length ? 1 : 2),
+      measure:
+`routine tasks submitted     ${lows}  (priority 0)
+already at workers          ${alreadyGone}
+still queued at that moment ${queuedThen.length}
+  dispatched before urgent  ${jumped}
+  dispatched after  urgent  ${queuedThen.length - jumped}`,
+      why: `The urgent task was submitted <em>last</em> and the scheduler still chose it ahead of
+        <b>${queuedThen.length - jumped} of the ${queuedThen.length}</b> tasks that were queued when it
+        arrived${jumped === 0 ? ' — every single one of them' : ''}. That is priority doing its job: it
+        reorders the backlog, and submission order stops mattering.<br><br>
+        Now the half that matters more. ${alreadyGone} tasks had <em>already been handed to workers</em>
+        before the urgent task existed, and priority could not touch one of them — a scheduler cannot reach
+        into a worker and take work back. So the work you pre-commit to workers is exactly the work priority
+        can no longer rescue. Experiment 5 measures how much this system pre-commits, and why it keeps that
+        number deliberately small.`,
+    };
+  },
+},
+{
+  n: 5, title: 'Backpressure: why the queue stays central', sub: 'capacity, measured',
+  intro: `Each worker holds one running task plus one queued — the two dots on each worker card. This
+          submits 20 tasks at once and samples the queue every 150 ms to see how many are actually held
+          back.`,
+  ask: () => `The pool has ${slotsTotal()} slots in total. Submit 20 tasks at once — how many sit PENDING a moment later?`,
+  opts: () => ['None — the scheduler hands all 20 to the workers straight away',
+               `About ${20 - slotsTotal()} — the workers only hold ${slotsTotal()} between them`,
+               'All 20 — nothing starts until the whole batch is queued'],
+  async run(ui) {
+    const tag = newTagFixed, total = 20, slots = slotsTotal();
+    ui.note('submitting 20 tasks at once…');
+    await Promise.all(Array.from({ length: total }, (_, i) =>
+      submitOne(`${tag}-load-${i + 1}`, 'bulk ' + (i + 1), 1)));
+    ui.note('sampling the queue…');
+    let peak = 0, peakInFlight = 0;
+    for (let i = 0; i < 14; i++) {
+      const all = (await fetchTasks()).filter(t => t.name.startsWith(tag + '-'));
+      const p = all.filter(t => t.state === 'PENDING').length;
+      const f = all.filter(t => t.state === 'DISPATCHED' || t.state === 'RUNNING').length;
+      if (p > peak) { peak = p; peakInFlight = f; }
+      await sleep(150);
+    }
+    ui.note('letting the batch drain…');
+    await waitFor(tag, total, 150000);
+    const expected = total - slots;
+    return {
+      correctIndex: peak === 0 ? 0 : (Math.abs(peak - expected) <= 3 ? 1 : 2),
+      measure:
+`submitted at once   ${total}
+worker slots         ${slots}  (${S.workers.length} workers x ${S.workers[0]?.capacity || 2})
+peak in flight       ${peakInFlight}
+peak held PENDING    ${peak}
+${peak + peakInFlight === total ? `in flight + pending  ${total}  (all accounted for)` : ''}`,
+      why: `The workers took ${peakInFlight} and the coordinator held the other ${peak} back. It could have
+        pushed all 20 into worker inboxes — and it would have looked faster on this screen. It refuses,
+        because a task sitting in a worker's inbox can no longer be reordered by priority (Experiment 4) or
+        redirected to a worker that just became free (Experiment 3).<br><br>
+        <em>Backpressure is not a limitation here; it is what keeps the other two algorithms meaningful.</em>`,
+    };
+  },
+},
+{
+  n: 6, title: 'Failure is an outcome, not an absence', sub: 'and what Phase 1 deliberately omits',
+  intro: `A payload beginning with <code>fail</code> makes a task fail on purpose. This submits one and
+          reads the ledger to see exactly what the system did about it.`,
+  ask: 'What happens to a task that fails while running?',
+  opts: () => ['It is retried automatically until it succeeds',
+               'It ends in FAILED, with the reason recorded',
+               'It disappears — only successful tasks are kept'],
+  async run(ui) {
+    const tag = newTagFixed;
+    ui.note('submitting a task that will fail…');
+    await submitOne(`${tag}-doomed`, 'fail on purpose', 5);
+    const [t] = await waitFor(tag, 1);
+    const evs = await api('GET', `/tasks/${t.id}/events`) || [];
+    const attempts = evs.filter(e => e.to_state === 'RUNNING').length;
+    return {
+      correctIndex: t.state !== 'FAILED' ? 2 : (attempts > 1 ? 0 : 1),
+      measure:
+`task           ${t.id}
+final state    ${t.state}
+error          ${(t.error || '(none)').slice(0, 28)}
+times started  ${attempts}  ${attempts === 1 ? '(no retry)' : ''}
+ledger         ${evs.map(e => e.to_state).join('→')}`,
+      why: `It ended in <b>FAILED</b> with the reason kept, and it was started exactly ${attempts} time — so
+        there is no retry. That is a real gap, and naming it is more useful than pretending otherwise.<br><br>
+        Worse: if the worker had <em>died</em> instead of returning an error, nothing would have noticed at
+        all. The <code>workers</code> table already records <code>last_heartbeat</code>; Phase 3 is where a
+        stale heartbeat starts meaning “that worker is gone, put its work back in the queue”. The next
+        experiment shows that same recovery already working for a different kind of failure.`,
+    };
+  },
+},
+{
+  n: 7, title: 'Does the system remember?', sub: 'durability and crash recovery',
+  intro: `Everything so far assumed the coordinator stays up. This one requires you to kill it. What
+          happens next depends entirely on which state store you started with.`,
+  ask: 'If the coordinator is killed while tasks are running, and then restarted — what survives?',
+  opts: () => ['Everything: finished results, and unfinished tasks resume',
+               'Only the finished results; unfinished tasks are stranded',
+               'Nothing at all'],
+  async run(ui) {
+    const rec = await api('GET', '/recovery');
+    if (!rec.durable) {
+      return {
+        correctIndex: 2,
+        measure:
+`store       memory
+durable     no
+recovered   n/a`,
+        why: `You are running with the in-memory store, so the honest answer is <b>nothing at all</b> — the
+          map lives in the process, and the process is gone.<br><br>
+          Now see the other half. Stop the coordinator, create a database called <code>scheduler</code> in
+          pgAdmin 4, and start it again with:<br>
+          <div class="measure">coordinator.exe -store postgres</div>
+          Then run this experiment again. The code does not change — only the store behind the interface does.`,
+      };
+    }
+    if (rec.requeued > 0) {
+      const all = await fetchTasks();
+      return {
+        correctIndex: 0,
+        measure:
+`store             ${rec.store.split(' ')[0]}
+tasks on record   ${all.length}
+rescued at start  ${rec.requeued}  (were in flight)`,
+        why: `The coordinator you are talking to now is a <em>different process</em> from the one that
+          accepted those tasks, and it found ${all.length} of them waiting in PostgreSQL. ${rec.requeued}
+          were caught mid-flight: no worker was executing them any more, so start-up put them back to
+          PENDING and the ledger records exactly that — open any of them and look for
+          <em>“requeued after coordinator restart”</em>.<br><br>
+          This is the same recovery Phase 3 will run when a heartbeat goes stale, and the same guarantee
+          Raft will extend across three coordinators in Phase 4.`,
+      };
+    }
+    ui.note('arming the experiment — submitting 12 tasks…');
+    const tag = newTagFixed;
+    await Promise.all(Array.from({ length: 12 }, (_, i) =>
+      submitOne(`${tag}-crash-${i + 1}`, 'survive me ' + (i + 1), 1)));
+    return {
+      manual: true,
+      why: `<b>12 tasks are running now. Kill the coordinator while they are still in flight:</b>
+        <div class="measure">1. switch to the coordinator's console window
+2. press Ctrl+C, or just close the window
+3. start it again (run-postgres.bat)
+4. reload this page and press Check</div>
+        Do it quickly, while tasks are still RUNNING — the point is to interrupt work in progress, not to
+        wait for it to finish politely.`,
+    };
+  },
+},
+];
+
+/* ---- lab engine ----------------------------------------------------------- */
+let newTagFixed = '';
+const expState = EXPERIMENTS.map(() => ({ open: false, prediction: null, result: null, running: false, note: '', done: false }));
+const optsOf = i => { const o = EXPERIMENTS[i].opts; return typeof o === 'function' ? o() : o; };
+const askOf  = i => { const a = EXPERIMENTS[i].ask;  return typeof a === 'function' ? a() : a; };
+
+function renderExps() {
+  $('experiments').innerHTML = EXPERIMENTS.map((e, i) => {
+    const st = expState[i];
+    return `<div class="exp${st.done ? ' done' : ''}" data-open="${st.open}">
+      <button onclick="openExp(${i})">
+        <span class="no">${st.done ? '✓' : e.n}</span>
+        <span><span class="t">${e.title}</span><span class="s">${e.sub}</span></span>
+      </button>
+      <div class="body">
+        <p style="font-size:12.5px;margin:12px 0 0">${e.intro}</p>
+        <div class="q">
+          <div class="ask">${esc(askOf(i))}</div>
+          ${optsOf(i).map((o, k) => `<label class="opt">
+              <input type="radio" name="p${i}" ${st.prediction === k ? 'checked' : ''}
+                     onchange="pick(${i},${k})"><span>${o}</span></label>`).join('')}
+        </div>
+        <button class="btn primary" onclick="runExp(${i})" ${st.running ? 'disabled' : ''}>
+          ${st.running ? 'Running…' : (st.done ? 'Run again' : 'Run the experiment')}</button>
+        ${st.running ? `<div class="running-note"><span class="spin"></span>${esc(st.note)}</div>` : ''}
+        ${resultHTML(i)}
+      </div></div>`;
+  }).join('');
+}
+
+function resultHTML(i) {
+  const st = expState[i], r = st.result;
+  if (!r) return '';
+  if (r.error) return `<div class="result wrong"><h4>Could not finish</h4>
+      <div class="why">${esc(r.error)}</div></div>`;
+  if (r.manual) return `<div class="result wrong"><h4>Over to you</h4>
+      <div class="why">${r.why}</div>
+      <button class="btn primary" style="margin-top:11px" onclick="runExp(${i})">Check what survived</button></div>`;
+  const guess = st.prediction, right = guess !== null && guess === r.correctIndex;
+  const head = guess === null ? 'Result' : (right ? 'Your prediction was right' : 'Not what you predicted');
+  return `<div class="result ${right || guess === null ? 'right' : 'wrong'}">
+      <h4>${head}</h4>
+      ${guess !== null && !right
+        ? `<div style="margin-bottom:9px">What actually happens: <b>${esc(optsOf(i)[r.correctIndex])}</b></div>` : ''}
+      ${r.measure ? `<div class="measure">${esc(r.measure)}</div>` : ''}
+      <div class="why">${r.why}</div></div>`;
+}
+
+function openExp(i) { expState.forEach((s, j) => s.open = (j === i ? !s.open : false)); renderExps(); }
+function pick(i, k) { expState[i].prediction = k; }
+
+async function runExp(i) {
+  const st = expState[i];
+  st.running = true; st.note = 'starting…'; st.result = null; renderExps();
+  newTagFixed = newTag(EXPERIMENTS[i].n);
+  const ui = { note: m => { st.note = m; renderExps(); } };
+  try {
+    st.result = await EXPERIMENTS[i].run(ui);
+    st.done = !st.result.manual;
+  } catch (err) {
+    st.result = { error: err.message || String(err) };
+  }
+  st.running = false;
+  renderExps(); updateProgress(); refresh();
+}
+
+function updateProgress() {
+  const done = expState.filter(s => s.done).length;
+  $('progtext').textContent = `${done} of ${EXPERIMENTS.length} done`;
+  $('progbar').style.width = (100 * done / EXPERIMENTS.length) + '%';
+}
+
+/* ---- boot ----------------------------------------------------------------- */
+async function boot() {
+  const cfg = await api('GET', '/algorithm');
+  S.algo = cfg.algorithm; S.store = cfg.store;
+  $('algo').innerHTML = cfg.available
+    .map(a => `<option value="${a}"${a === cfg.algorithm ? ' selected' : ''}>${a}</option>`).join('');
+  const short = cfg.store.split(' ')[0];
+  $('store').innerHTML = `store <b>${esc(short)}</b>`;
+  $('store').title = cfg.store + (short === 'memory'
+    ? ' — nothing survives a restart. Run with -store postgres for the durable version.'
+    : ' — task state, the audit trail and the worker registry are durable.');
+
+  // A department can drop its own crest in with -logo; the built-in mark is the fallback.
+  fetch('/brand/logo').then(r => { if (r.ok) $('crest').innerHTML = '<img src="/brand/logo" alt="COOU">'; })
+                      .catch(() => {});
+
+  renderConcepts(); renderExps(); updateProgress();
+  await refresh();
+  setInterval(refresh, 700);
+}
+boot();
+</script>
+</body>
+</html>

@@ -1,0 +1,14 @@
+# Build output
+/bin/
+*.exe
+*.test
+*.out
+
+# Logs and local state
+*.log
+coverage.*
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
