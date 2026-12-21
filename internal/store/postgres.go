@@ -45,10 +45,45 @@ type Postgres struct {
 	// separate schemas in one database (the tests use one each) do not wake
 	// each other.
 	chDispatch, chChange string
-	wake                 hub
-	ctx                  context.Context // ends at Close; the listener runs until then
+	wake                 hub             // delivers what the listener hears
+	outbox               outbox          // collects what the notifier sends
+	ctx                  context.Context // ends at Close; the background loops run until then
 	stop                 context.CancelFunc
-	listening            sync.WaitGroup
+	background           sync.WaitGroup
+}
+
+// outbox collects the wake-ups that writes have committed and the notifier
+// has not yet sent. Repeats collapse: one "change" and one wake per worker
+// say all there is to say.
+type outbox struct {
+	mu      sync.Mutex
+	change  bool
+	workers map[string]bool
+	ready   chan struct{} // capacity 1: the notifier has something to send
+}
+
+func (o *outbox) put(change bool, workers []string) {
+	o.mu.Lock()
+	o.change = o.change || change
+	for _, w := range workers {
+		o.workers[w] = true
+	}
+	o.mu.Unlock()
+	select {
+	case o.ready <- struct{}{}:
+	default:
+	}
+}
+
+func (o *outbox) take() (change bool, workers []string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	change, o.change = o.change, false
+	for w := range o.workers {
+		workers = append(workers, w)
+	}
+	clear(o.workers)
+	return change, workers
 }
 
 // OpenPostgres connects to dsn, brings the schema up to date, and returns a
@@ -88,12 +123,15 @@ func OpenPostgres(ctx context.Context, dsn string) (*Postgres, error) {
 		return nil, err
 	}
 	p := &Postgres{pool: pool, name: "postgres (" + where + ")",
-		chDispatch: schema + ".dispatch", chChange: schema + ".change"}
+		chDispatch: schema + ".dispatch", chChange: schema + ".change",
+		outbox: outbox{workers: make(map[string]bool), ready: make(chan struct{}, 1)}}
 	p.ctx, p.stop = context.WithCancel(context.Background())
 	p.wake.onFirst = func() {
-		p.listening.Add(1)
+		p.background.Add(1)
 		go p.listen()
 	}
+	p.background.Add(1)
+	go p.notify()
 	return p, nil
 }
 
@@ -101,9 +139,48 @@ func (p *Postgres) Backend() string { return p.name }
 
 func (p *Postgres) Close() error {
 	p.stop()
-	p.listening.Wait()
+	p.background.Wait()
 	p.pool.Close()
 	return nil
+}
+
+// notify sends the wake-ups that writes have committed, outside the
+// transactions that made them.
+//
+// PostgreSQL orders notifications by serialising the commits of the
+// transactions that send them: each takes a database-wide lock before
+// writing its commit record and keeps it until the record is flushed. Sent
+// from inside the writes, notifications made every write wait its turn at
+// that lock for a disk flush of its own, and no two could share one; that,
+// not the disk, set the throughput ceiling. Sent from here, they go in one
+// statement for everything that has collected, with synchronous_commit off
+// for that statement alone (a notification needs no durability), so the
+// lock is held for no flush at all.
+//
+// A wake-up lost here (an error, or a crash after the write committed) only
+// costs its recipient a poll interval.
+func (p *Postgres) notify() {
+	defer p.background.Done()
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-p.outbox.ready:
+		}
+		change, workers := p.outbox.take()
+		channels := make([]string, 0, len(workers)+1)
+		payloads := make([]string, 0, len(workers)+1)
+		if change {
+			channels, payloads = append(channels, p.chChange), append(payloads, "")
+		}
+		for _, w := range workers {
+			channels, payloads = append(channels, p.chDispatch), append(payloads, w)
+		}
+		ctx, cancel := timeout(p.ctx)
+		_, _ = p.pool.Exec(ctx, `SELECT set_config('synchronous_commit', 'off', true), pg_notify(c, m)
+			FROM unnest($1::text[], $2::text[]) AS n(c, m)`, channels, payloads)
+		cancel()
+	}
 }
 
 // WakeOnDispatch implements Waker.
@@ -119,7 +196,7 @@ func (p *Postgres) WakeOnChange(ctx context.Context) <-chan struct{} {
 // listen holds one connection out of the pool in LISTEN mode and fans its
 // notifications out to subscribers, reconnecting until the store is closed.
 func (p *Postgres) listen() {
-	defer p.listening.Done()
+	defer p.background.Done()
 	for p.ctx.Err() == nil {
 		_ = p.listenOnce()
 		select {
@@ -229,11 +306,12 @@ func (p *Postgres) Create(ctx context.Context, nt NewTask) (task.Task, error) {
 			INSERT INTO task_events (task_id, to_state, detail)
 			SELECT id, 'PENDING', 'submitted' FROM t
 		)
-		SELECT ` + taskColumns + ` FROM t, LATERAL (SELECT pg_notify($5, '')) n`
-	t, err := scanTask(p.pool.QueryRow(ctx, q, nt.Name, nt.Payload, nt.Priority, nt.MaxAttempts, p.chChange))
+		SELECT ` + taskColumns + ` FROM t`
+	t, err := scanTask(p.pool.QueryRow(ctx, q, nt.Name, nt.Payload, nt.Priority, nt.MaxAttempts))
 	if err != nil {
 		return task.Task{}, fmt.Errorf("insert task: %w", err)
 	}
+	p.outbox.put(true, nil)
 	return t, nil
 }
 
@@ -331,13 +409,16 @@ func (p *Postgres) Retry(ctx context.Context, id string) (task.Task, error) {
 			INSERT INTO task_events (task_id, from_state, to_state, fence, detail)
 			SELECT id, 'FAILED', 'PENDING', fence, 'retried by client' FROM r
 		)
-		SELECT ` + taskColumns + ` FROM r, LATERAL (SELECT pg_notify($2, '')) n`
-	t, err := scanTask(p.pool.QueryRow(ctx, q, id, p.chChange))
+		SELECT ` + taskColumns + ` FROM r`
+	t, err := scanTask(p.pool.QueryRow(ctx, q, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		if _, err := p.Get(ctx, id); err != nil {
 			return task.Task{}, err
 		}
 		return task.Task{}, ErrNotRetryable
+	}
+	if err == nil {
+		p.outbox.put(true, nil)
 	}
 	return t, err
 }
@@ -510,20 +591,21 @@ func (p *Postgres) Dispatch(ctx context.Context, term Term, as []Assignment, cla
 			RETURNING worker_id
 		)
 		SELECT (SELECT count(*) FROM e),
-		       (SELECT count(*) FROM (SELECT DISTINCT worker_id FROM e) w,
-		                             LATERAL (SELECT pg_notify($6, w.worker_id)) n)`
+		       (SELECT coalesce(array_agg(DISTINCT worker_id), '{}') FROM e)`
 
-	var n, woken int
+	var n int
+	var woken []string
 	err := p.tx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		if err := checkTerm(ctx, tx, term); err != nil {
 			return err
 		}
-		return tx.QueryRow(ctx, q, ids, workers, term.Algorithm, micros(claimTTL), term.Epoch, p.chDispatch).
+		return tx.QueryRow(ctx, q, ids, workers, term.Algorithm, micros(claimTTL), term.Epoch).
 			Scan(&n, &woken)
 	})
 	if err != nil {
 		return 0, err
 	}
+	p.outbox.put(false, woken)
 	return n, nil
 }
 
@@ -625,14 +707,13 @@ func (p *Postgres) Reap(ctx context.Context, term Term, deadAfter time.Duration,
 func (p *Postgres) RegisterWorker(ctx context.Context, id string, capacity int) error {
 	ctx, cancel := timeout(ctx)
 	defer cancel()
-	var n int
-	return p.pool.QueryRow(ctx, `WITH w AS (
-			INSERT INTO workers (id, capacity) VALUES ($1, $2)
-			ON CONFLICT (id) DO UPDATE SET capacity = EXCLUDED.capacity,
-				state = 'ALIVE', last_heartbeat = now()
-			RETURNING id
-		)
-		SELECT count(*) FROM w, LATERAL (SELECT pg_notify($3, '')) n`, id, capacity, p.chChange).Scan(&n)
+	_, err := p.pool.Exec(ctx, `INSERT INTO workers (id, capacity) VALUES ($1, $2)
+		ON CONFLICT (id) DO UPDATE SET capacity = EXCLUDED.capacity,
+			state = 'ALIVE', last_heartbeat = now()`, id, capacity)
+	if err == nil {
+		p.outbox.put(true, nil)
+	}
+	return err
 }
 
 func (p *Postgres) Heartbeat(ctx context.Context, workerID string, held []Held, runTTL time.Duration) ([]Held, error) {
@@ -728,14 +809,15 @@ func (p *Postgres) Complete(ctx context.Context, workerID string, h Held, result
 			SELECT id, 'RUNNING', 'COMPLETED', worker_id, algorithm, fence, $4::text FROM c
 			RETURNING 1
 		)
-		SELECT count(*) FROM e, LATERAL (SELECT pg_notify($5, '')) n`
+		SELECT count(*) FROM e`
 	var n int
-	if err := p.pool.QueryRow(ctx, q, workerID, h.TaskID, h.Fence, result, p.chChange).Scan(&n); err != nil {
+	if err := p.pool.QueryRow(ctx, q, workerID, h.TaskID, h.Fence, result).Scan(&n); err != nil {
 		return err
 	}
 	if n == 0 {
 		return ErrLeaseLost
 	}
+	p.outbox.put(true, nil)
 	return nil
 }
 
@@ -766,11 +848,14 @@ func (p *Postgres) Fail(ctx context.Context, workerID string, h Held, msg string
 			FROM f
 			RETURNING to_state
 		)
-		SELECT e.to_state FROM e, LATERAL (SELECT pg_notify($7, '')) n`
+		SELECT to_state FROM e`
 	var to task.State
-	err := p.pool.QueryRow(ctx, q, workerID, h.TaskID, h.Fence, msg, micros(retry.Base), micros(retry.Cap), p.chChange).Scan(&to)
+	err := p.pool.QueryRow(ctx, q, workerID, h.TaskID, h.Fence, msg, micros(retry.Base), micros(retry.Cap)).Scan(&to)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", ErrLeaseLost
+	}
+	if err == nil {
+		p.outbox.put(true, nil)
 	}
 	return to, err
 }
@@ -803,11 +888,10 @@ func (p *Postgres) Leave(ctx context.Context, workerID string) (int, error) {
 		if _, err := tx.Exec(ctx, `UPDATE workers SET state = 'LEFT' WHERE id = $1`, workerID); err != nil {
 			return err
 		}
-		if err := tx.QueryRow(ctx, release, workerID).Scan(&n); err != nil || n == 0 {
-			return err
-		}
-		_, err := tx.Exec(ctx, `SELECT pg_notify($1, '')`, p.chChange)
-		return err
+		return tx.QueryRow(ctx, release, workerID).Scan(&n)
 	})
+	if err == nil && n > 0 {
+		p.outbox.put(true, nil)
+	}
 	return n, err
 }
