@@ -200,3 +200,29 @@ func TestNewUnknownAlgorithm(t *testing.T) {
 		t.Error("New(\"random\") should fail")
 	}
 }
+
+func TestPlanFillsEveryFreeSlot(t *testing.T) {
+	pool := []Worker{{ID: "1", Load: 1, Capacity: 2}, {ID: "2", Load: 0, Capacity: 2}}
+	pending := tasks([2]int{1, 0}, [2]int{2, 0}, [2]int{3, 9}, [2]int{4, 0}, [2]int{5, 0})
+
+	got := Plan(&LeastLoaded{}, pending, pool)
+	want := []Decision{{"a-task", "2"}, {"b-task", "1"}, {"c-task", "2"}}
+	if len(got) != len(want) {
+		t.Fatalf("Plan = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("decision %d = %v, want %v", i, got[i], want[i])
+		}
+	}
+	if pool[0].Load != 1 || len(pending) != 5 {
+		t.Error("Plan must not modify its arguments")
+	}
+
+	// Priority takes the urgent task first, then waits on the full worker
+	// at the head of its rotation rather than skipping it.
+	got = Plan(&Priority{}, pending, pool)
+	if len(got) != 2 || got[0].TaskID != "c-task" {
+		t.Errorf("Plan(priority) = %v; want c-task first and a stop at the full worker", got)
+	}
+}

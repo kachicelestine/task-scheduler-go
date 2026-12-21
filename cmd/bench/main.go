@@ -1,6 +1,7 @@
-// Command bench measures the three scheduling algorithms against a running
-// coordinator, so the figures reported in the project are reproducible rather
-// than asserted.
+// Command bench compares the three scheduling algorithms against a running
+// cluster: throughput, latency, fairness across workers, and how much sooner
+// urgent work finishes. (For the protocol's own throughput and latency, see
+// cmd/loadtest.)
 //
 // It submits a fixed batch of tasks, waits for every one of them to reach a
 // terminal state, and then reconstructs the measurements from the coordinator's
@@ -63,7 +64,7 @@ func main() {
 
 	if err := ping(*addr); err != nil {
 		fmt.Fprintf(os.Stderr, "\n  Cannot reach a coordinator at %s\n"+
-			"  Start one first:  coordinator.exe -open=false\n\n", *addr)
+			"  Start one first:  go run ./cmd/coordinator\n\n", *addr)
 		os.Exit(1)
 	}
 
@@ -104,6 +105,9 @@ func measure(addr, algo string, n int) (result, error) {
 	if err := setAlgorithm(addr, algo); err != nil {
 		return result{}, err
 	}
+	// The algorithm is cluster-wide; the leader picks a change up when it
+	// next renews its lease, every third of a lease (a second, by default).
+	time.Sleep(1500 * time.Millisecond)
 
 	// Wait for the system to go completely quiet before starting. Without
 	// this a batch inherits the previous batch's backlog and measures the
@@ -152,15 +156,9 @@ func waitQuiet(addr string) error {
 	deadline := time.Now().Add(5 * time.Minute)
 	stable := 0
 	for {
-		all, err := listTasks(addr)
+		busy, err := inFlight(addr)
 		if err != nil {
 			return err
-		}
-		busy := 0
-		for _, t := range all {
-			if !t.terminal() {
-				busy++
-			}
 		}
 		if busy == 0 {
 			// Require several consecutive quiet polls: the dispatch loop
@@ -212,8 +210,22 @@ func submit(addr, name string, priority int) error {
 	return nil
 }
 
+// inFlight counts the tasks not yet finished, across the whole store.
+func inFlight(addr string) (int, error) {
+	resp, err := http.Get(addr + "/stats")
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	var s map[string]int
+	if err := json.NewDecoder(resp.Body).Decode(&s); err != nil {
+		return 0, err
+	}
+	return s["PENDING"] + s["DISPATCHED"] + s["RUNNING"], nil
+}
+
 func listTasks(addr string) ([]task, error) {
-	resp, err := http.Get(addr + "/tasks")
+	resp, err := http.Get(addr + "/tasks?limit=10000")
 	if err != nil {
 		return nil, err
 	}

@@ -1,13 +1,10 @@
--- Distributed Task Scheduler -- PostgreSQL schema
+-- 0001: the Phase 1 schema, unchanged.
 --
--- The coordinator applies this file itself on start-up, so you never have to
--- run it by hand. It is shipped as a readable file as well so the schema can
--- be inspected, reviewed, or recreated from pgAdmin 4 (Query Tool -> paste ->
--- Execute). Every statement is idempotent: running it twice is harmless.
---
--- This is a create-if-absent bootstrap rather than a migration framework:
--- existing tables are left alone. If this file changes, drop the three tables
--- and let the coordinator rebuild them.
+-- Phase 1 applied this file on every start-up instead of migrating, which is
+-- why every statement is idempotent. That property is kept on purpose: a
+-- database created by Phase 1 has no schema_migrations table, so the runner
+-- applies 0001 to it again, finds everything already there, and records it.
+-- Changes go in later migrations, never here.
 --
 -- Three tables, each with one job:
 --

@@ -166,3 +166,36 @@ func (l *LeastLoaded) Select(pending []task.Task, workers []Worker) (Decision, b
 	}
 	return Decision{TaskID: pending[0].ID, WorkerID: best.ID}, true
 }
+
+// Plan makes as many decisions as the snapshot allows, applying each one to
+// its own copy of the snapshot before making the next: the chosen task leaves
+// the queue and the chosen worker's load goes up. The leader applies the
+// whole plan in one write, so one round trip schedules a full batch.
+//
+// Plan stops at the first refusal. For round-robin and priority that means
+// the next worker in rotation is full, and they wait for it rather than skip.
+func Plan(s Scheduler, pending []task.Task, workers []Worker) []Decision {
+	queue := append([]task.Task(nil), pending...)
+	pool := append([]Worker(nil), workers...)
+	var out []Decision
+	for len(queue) > 0 {
+		d, ok := s.Select(queue, pool)
+		if !ok {
+			break
+		}
+		out = append(out, d)
+		for i := range queue {
+			if queue[i].ID == d.TaskID {
+				queue = append(queue[:i], queue[i+1:]...)
+				break
+			}
+		}
+		for i := range pool {
+			if pool[i].ID == d.WorkerID {
+				pool[i].Load++
+				break
+			}
+		}
+	}
+	return out
+}

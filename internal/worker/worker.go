@@ -1,359 +1,399 @@
-// Package worker runs the pool of workers and the dispatch loop that feeds it.
+// Package worker executes tasks. A worker claims what the leader dispatched
+// to it, runs each attempt under a lease it keeps renewing, and records the
+// outcome against the fence it was given.
 //
-// Phase 1 keeps the workers inside the coordinator process: each one is a
-// goroutine reading task IDs from its own buffered channel. That channel is
-// the seam where Phase 2 drops in Valkey Streams -- the worker loop itself
-// does not care where the task ID came from.
+// A worker shares nothing with a coordinator but the store, so it can run
+// in a process of its own (cmd/worker) or inside a coordinator (-workers N).
+// Either way it holds three promises:
+//
+//   - It renews the lease on every attempt it is running, once per Heartbeat.
+//     If the store says an attempt is no longer its own, it abandons it.
+//   - If it cannot renew for LeaseTTL, it assumes its leases have run out and
+//     abandons everything: by then the leader may have handed the work on,
+//     and running it twice is worse than running it late.
+//   - On shutdown it stops claiming, gives running attempts until Drain to
+//     finish, and hands back whatever is left without charging an attempt.
 package worker
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
-	"math/rand"
-	"sort"
-	"strings"
+	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/kachicelestine/task-scheduler-go/internal/scheduler"
 	"github.com/kachicelestine/task-scheduler-go/internal/store"
 	"github.com/kachicelestine/task-scheduler-go/internal/task"
 )
 
-const (
-	// workerCapacity is how many tasks one worker may hold at once: one it is
-	// executing plus one queued behind it. Capping this is what keeps the
-	// backlog in the coordinator instead of pre-committing it to workers --
-	// which is what lets the priority algorithm reorder that backlog, and lets
-	// the least-loaded algorithm see a load worth balancing.
-	workerCapacity = 2
+// Handler does the work of one attempt. It must return when ctx is done;
+// an attempt that ignores its context keeps its slot until it returns.
+type Handler func(ctx context.Context, t task.Task) (result string, err error)
 
-	dispatchTick  = 25 * time.Millisecond // how often the dispatcher looks for work
-	heartbeatTick = 5 * time.Second       // how often workers stamp the registry
+// Config tunes a worker. Zero values take the defaults below.
+type Config struct {
+	ID             string
+	Capacity       int           // attempts run at once
+	Poll           time.Duration // how often to look for new work while there is room
+	Heartbeat      time.Duration // how often to renew leases
+	LeaseTTL       time.Duration // how long each renewal lasts; several heartbeats
+	AttemptTimeout time.Duration // the longest one attempt may run
+	Drain          time.Duration // how long shutdown waits for running attempts
+	Retry          store.Retry   // backoff after a failed attempt
+	Logger         *slog.Logger
+}
+
+// Defaults.
+const (
+	DefaultCapacity       = 2
+	DefaultPoll           = 25 * time.Millisecond
+	DefaultHeartbeat      = time.Second
+	DefaultLeaseTTL       = 5 * time.Second
+	DefaultAttemptTimeout = 30 * time.Second
+	DefaultDrain          = 10 * time.Second
 )
 
-// Status is the dashboard's view of one worker.
-type Status struct {
-	ID       string `json:"id"`
-	Load     int    `json:"load"`              // non-terminal tasks assigned to it
-	Capacity int    `json:"capacity"`          // most it may hold at once
-	Busy     bool   `json:"busy"`              // currently executing something
-	Current  string `json:"current,omitempty"` // ID of the task it is executing
-	Done     int    `json:"completed"`         // tasks finished since start-up
+// DefaultRetry is the backoff after a failed attempt.
+var DefaultRetry = store.Retry{Base: 500 * time.Millisecond, Cap: 30 * time.Second}
+
+func (c Config) withDefaults() Config {
+	if c.Capacity <= 0 {
+		c.Capacity = DefaultCapacity
+	}
+	if c.Poll <= 0 {
+		c.Poll = DefaultPoll
+	}
+	if c.Heartbeat <= 0 {
+		c.Heartbeat = DefaultHeartbeat
+	}
+	if c.LeaseTTL <= 0 {
+		c.LeaseTTL = DefaultLeaseTTL
+	}
+	if c.AttemptTimeout <= 0 {
+		c.AttemptTimeout = DefaultAttemptTimeout
+	}
+	if c.Drain <= 0 {
+		c.Drain = DefaultDrain
+	}
+	if c.Retry == (store.Retry{}) {
+		c.Retry = DefaultRetry
+	}
+	if c.Logger == nil {
+		c.Logger = slog.Default()
+	}
+	return c
 }
 
-type node struct {
-	id    string
-	inbox chan string
+// Why an attempt's context was cancelled. The first three mean the outcome
+// is no longer this worker's to record.
+var (
+	errLeaseLost = errors.New("lease lost")
+	errFenced    = errors.New("could not renew leases; abandoning attempts")
+	errShutdown  = errors.New("worker shutting down")
+	errTimedOut  = errors.New("attempt timed out")
+)
+
+// Worker runs attempts. Create one with New and start it with Run.
+type Worker struct {
+	st     store.Store
+	cfg    Config
+	handle Handler
+	log    *slog.Logger
 
 	mu      sync.Mutex
-	current string
-	done    int
+	running map[string]*attempt
+	wake    chan struct{}
+	fenced  atomic.Bool // leases presumed lost: claim nothing until a heartbeat gets through
+
+	completed, failed, abandoned atomic.Int64
 }
 
-// Pool owns the workers, the dispatch loop, and the active algorithm.
-type Pool struct {
-	store store.Store
-	nodes []*node
-
-	mu    sync.RWMutex
-	sched scheduler.Scheduler
-
-	stop chan struct{}
-	wg   sync.WaitGroup
-	rnd  *rand.Rand
-	rmu  sync.Mutex
+type attempt struct {
+	held   store.Held
+	cancel context.CancelCauseFunc
 }
 
-// NewPool creates n hardcoded workers (worker-1 .. worker-n) driven by sched.
-func NewPool(st store.Store, sched scheduler.Scheduler, n int) *Pool {
-	if n < 1 {
-		n = 1
+// Stats counts what this worker process has done since it started.
+type Stats struct {
+	ID        string `json:"id"`
+	Running   int    `json:"running"`
+	Completed int64  `json:"completed"`
+	Failed    int64  `json:"failed"`    // attempts that returned an error
+	Abandoned int64  `json:"abandoned"` // attempts given up: lease lost, fenced, or shut down
+}
+
+// New returns a worker that runs h. It does nothing until Run.
+func New(st store.Store, cfg Config, h Handler) *Worker {
+	cfg = cfg.withDefaults()
+	return &Worker{
+		st:      st,
+		cfg:     cfg,
+		handle:  h,
+		log:     cfg.Logger.With("worker", cfg.ID),
+		running: make(map[string]*attempt),
+		wake:    make(chan struct{}, 1),
 	}
-	p := &Pool{
-		store: st,
-		sched: sched,
-		stop:  make(chan struct{}),
-		rnd:   rand.New(rand.NewSource(time.Now().UnixNano())),
-	}
-	for i := 1; i <= n; i++ {
-		p.nodes = append(p.nodes, &node{
-			id:    fmt.Sprintf("worker-%d", i),
-			inbox: make(chan string, workerCapacity),
-		})
-	}
-	return p
 }
 
-// Start registers the workers, then launches the dispatch loop, the heartbeat
-// loop and every worker goroutine.
-func (p *Pool) Start(ctx context.Context) error {
-	for _, n := range p.nodes {
-		if err := p.store.RegisterWorker(ctx, n.id, workerCapacity); err != nil {
-			return fmt.Errorf("register %s: %w", n.id, err)
-		}
-	}
-
-	p.wg.Add(2)
-	go p.dispatchLoop()
-	go p.heartbeatLoop()
-	for _, n := range p.nodes {
-		p.wg.Add(1)
-		go p.runWorker(n)
-	}
-	return nil
+// Stats reports this worker's counters.
+func (w *Worker) Stats() Stats {
+	w.mu.Lock()
+	n := len(w.running)
+	w.mu.Unlock()
+	return Stats{ID: w.cfg.ID, Running: n, Completed: w.completed.Load(),
+		Failed: w.failed.Load(), Abandoned: w.abandoned.Load()}
 }
 
-// Stop shuts the pool down and waits for the goroutines to exit.
-func (p *Pool) Stop() {
-	close(p.stop)
-	p.wg.Wait()
-}
-
-// Algorithm reports the scheduling algorithm currently in use.
-func (p *Pool) Algorithm() string {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.sched.Name()
-}
-
-// SetAlgorithm swaps the scheduling algorithm while the pool is running.
-func (p *Pool) SetAlgorithm(name string) error {
-	s, err := scheduler.New(name)
-	if err != nil {
+// Run registers the worker and executes attempts until ctx is done, then
+// drains and leaves. It returns an error only if it could never register.
+func (w *Worker) Run(ctx context.Context) error {
+	if err := w.register(ctx); err != nil {
 		return err
 	}
-	p.mu.Lock()
-	p.sched = s
-	p.mu.Unlock()
+	w.log.Info("worker started", "capacity", w.cfg.Capacity, "lease", w.cfg.LeaseTTL)
+
+	// The heartbeat outlives ctx: running attempts keep their leases
+	// through the drain.
+	hbCtx, stopHB := context.WithCancel(context.Background())
+	hbDone := make(chan struct{})
+	go func() { defer close(hbDone); w.heartbeat(hbCtx) }()
+
+	// A store that can push wake-ups tells us the moment the leader
+	// dispatches to us; the poll stays as the backstop.
+	var dispatched <-chan struct{}
+	if wk, ok := w.st.(store.Waker); ok {
+		dispatched = wk.WakeOnDispatch(ctx, w.cfg.ID)
+	}
+
+	var attempts sync.WaitGroup
+	poll := time.NewTicker(w.cfg.Poll)
+	defer poll.Stop()
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			continue
+		case <-poll.C:
+		case <-w.wake:
+		case <-dispatched:
+		}
+		if w.fenced.Load() {
+			continue
+		}
+		free := w.cfg.Capacity - w.Stats().Running
+		if free <= 0 {
+			continue
+		}
+		claimed, err := w.st.Claim(ctx, w.cfg.ID, free, w.cfg.LeaseTTL)
+		if err != nil {
+			if ctx.Err() == nil {
+				w.log.Warn("claim failed", "err", err)
+			}
+			continue
+		}
+		for _, t := range claimed {
+			w.start(&attempts, t)
+		}
+	}
+
+	w.log.Info("draining", "running", w.Stats().Running, "deadline", w.cfg.Drain)
+	if !waitFor(&attempts, w.cfg.Drain) {
+		w.abandonAll(errShutdown)
+		waitFor(&attempts, time.Second) // a handler that ignores its context is left behind
+	}
+	stopHB()
+	<-hbDone
+
+	// Hand back anything still held: dispatches never claimed, and attempts
+	// the drain deadline cut short. Neither is charged an attempt.
+	leaveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	n, err := w.st.Leave(leaveCtx, w.cfg.ID)
+	if err != nil {
+		w.log.Warn("leave failed; leases will expire instead", "err", err)
+	}
+	s := w.Stats()
+	w.log.Info("worker stopped", "released", n, "completed", s.Completed, "failed", s.Failed, "abandoned", s.Abandoned)
 	return nil
 }
 
-// Workers reports the state of every worker, ordered by ID.
-func (p *Pool) Workers(ctx context.Context) ([]Status, error) {
-	load, err := p.store.LoadByWorker(ctx)
-	if err != nil {
-		return nil, err
+func (w *Worker) register(ctx context.Context) error {
+	for {
+		err := w.st.RegisterWorker(ctx, w.cfg.ID, w.cfg.Capacity)
+		if err == nil {
+			return nil
+		}
+		w.log.Warn("register failed; retrying", "err", err)
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("register worker %s: %w", w.cfg.ID, err)
+		case <-time.After(time.Second):
+		}
 	}
-	out := make([]Status, 0, len(p.nodes))
-	for _, n := range p.nodes {
-		n.mu.Lock()
-		cur, done := n.current, n.done
-		n.mu.Unlock()
-		out = append(out, Status{
-			ID:       n.id,
-			Load:     load[n.id],
-			Capacity: workerCapacity,
-			Busy:     cur != "",
-			Current:  cur,
-			Done:     done,
-		})
-	}
-	return out, nil
 }
 
-// heartbeatLoop keeps each worker's registry entry fresh. Phase 1 only writes
-// the stamp; Phase 3 is where a stale stamp starts meaning "this worker died,
-// re-queue its work".
-func (p *Pool) heartbeatLoop() {
-	defer p.wg.Done()
-	ticker := time.NewTicker(heartbeatTick)
-	defer ticker.Stop()
+// start runs one attempt in its own goroutine. Its context is its own, not
+// the worker's: an attempt is ended by its timeout, by losing its lease, or
+// by the drain deadline, never just because shutdown has begun.
+func (w *Worker) start(wg *sync.WaitGroup, t task.Task) {
+	held := store.Held{TaskID: t.ID, Fence: t.Fence}
+	actx, cancel := context.WithCancelCause(context.Background())
+	tctx, stopTimer := context.WithTimeoutCause(actx, w.cfg.AttemptTimeout, errTimedOut)
 
-	for {
-		select {
-		case <-p.stop:
-			return
-		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(context.Background(), heartbeatTick)
-			for _, n := range p.nodes {
-				if err := p.store.Heartbeat(ctx, n.id); err != nil {
-					log.Printf("heartbeat %s: %v", n.id, err)
-					break
-				}
+	w.mu.Lock()
+	w.running[t.ID] = &attempt{held: held, cancel: cancel}
+	w.mu.Unlock()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer func() {
+			stopTimer()
+			cancel(nil)
+			w.mu.Lock()
+			delete(w.running, t.ID)
+			w.mu.Unlock()
+			select {
+			case w.wake <- struct{}{}:
+			default:
 			}
-			cancel()
+		}()
+
+		log := w.log.With("task", t.ID, "attempt", t.Attempts, "fence", t.Fence)
+		result, err := w.safely(tctx, t)
+		cause := context.Cause(tctx)
+
+		// A result in hand is always worth offering: the fence decides
+		// whether it still counts. A failure caused by our own cancellation
+		// is not the task's fault, and is not recorded against it.
+		if err != nil && (errors.Is(cause, errLeaseLost) || errors.Is(cause, errFenced) || errors.Is(cause, errShutdown)) {
+			w.abandoned.Add(1)
+			log.Warn("attempt abandoned", "reason", cause)
+			return
 		}
+
+		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err == nil {
+			err = w.st.Complete(rctx, w.cfg.ID, held, result)
+			if err == nil {
+				w.completed.Add(1)
+				log.Debug("completed")
+				return
+			}
+		} else {
+			msg := err.Error()
+			if errors.Is(cause, errTimedOut) {
+				msg = fmt.Sprintf("attempt timed out after %s", w.cfg.AttemptTimeout)
+			}
+			w.failed.Add(1)
+			var to task.State
+			to, err = w.st.Fail(rctx, w.cfg.ID, held, msg, w.cfg.Retry)
+			if err == nil {
+				log.Info("attempt failed", "err", msg, "now", to)
+				return
+			}
+		}
+		if errors.Is(err, store.ErrLeaseLost) {
+			w.abandoned.Add(1)
+			log.Warn("outcome discarded: the lease was lost before it could be recorded")
+			return
+		}
+		// The store is unreachable. The lease will run out and the leader
+		// will retry the task; there is nothing better to do from here.
+		log.Error("could not record outcome", "err", err)
+	}()
+}
+
+// safely runs the handler, turning a panic into a failed attempt rather
+// than a dead process.
+func (w *Worker) safely(ctx context.Context, t task.Task) (result string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("handler panicked: %v", r)
+		}
+	}()
+	return w.handle(ctx, t)
+}
+
+// abandonAll cancels every running attempt with the given cause.
+func (w *Worker) abandonAll(cause error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, a := range w.running {
+		a.cancel(cause)
 	}
 }
 
-// dispatchLoop repeatedly asks the scheduler for a decision and acts on it.
-func (p *Pool) dispatchLoop() {
-	defer p.wg.Done()
-	ticker := time.NewTicker(dispatchTick)
-	defer ticker.Stop()
-
+// heartbeat renews leases until ctx is done, abandoning attempts the store
+// says are no longer this worker's, and every attempt if renewal has failed
+// for long enough that the leases must be presumed expired.
+func (w *Worker) heartbeat(ctx context.Context) {
+	tick := time.NewTicker(w.cfg.Heartbeat)
+	defer tick.Stop()
+	lastOK := time.Now()
 	for {
 		select {
-		case <-p.stop:
+		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			// Drain as much of the pending queue as the workers will take.
-			for {
-				dispatched, err := p.dispatchOne(context.Background())
-				if err != nil {
-					// A store that is briefly unreachable must not kill the
-					// scheduler: log it and try again on the next tick.
-					log.Printf("dispatch: %v", err)
-					break
-				}
-				if !dispatched {
-					break
-				}
+		case <-tick.C:
+		}
+
+		w.mu.Lock()
+		held := make([]store.Held, 0, len(w.running))
+		for _, a := range w.running {
+			held = append(held, a.held)
+		}
+		w.mu.Unlock()
+
+		sent := time.Now()
+		lost, err := w.st.Heartbeat(ctx, w.cfg.ID, held, w.cfg.LeaseTTL)
+		switch {
+		case errors.Is(err, store.ErrUnknownWorker):
+			// Someone removed our registration. Register again; the leases
+			// are checked on the next beat.
+			w.log.Warn("registration missing; registering again")
+			_ = w.st.RegisterWorker(ctx, w.cfg.ID, w.cfg.Capacity)
+			continue
+		case err != nil:
+			// Every lease this worker holds was renewed at lastOK at the
+			// latest, by a clock that cannot be behind ours, so none can
+			// outlive lastOK + LeaseTTL. Past that, assume they are gone.
+			if time.Since(lastOK) >= w.cfg.LeaseTTL && !w.fenced.Swap(true) {
+				w.log.Error("cannot renew leases; abandoning running attempts", "err", err,
+					"since", time.Since(lastOK).Round(time.Millisecond))
+				w.abandonAll(errFenced)
+			} else if ctx.Err() == nil {
+				w.log.Warn("heartbeat failed", "err", err)
+			}
+			continue
+		}
+		lastOK = sent
+		if w.fenced.Swap(false) {
+			// Back in touch. What was abandoned stays abandoned (the leases
+			// may well have gone to another worker), but new work is fine.
+			w.log.Info("heartbeat restored; taking work again")
+		}
+		for _, h := range lost {
+			w.mu.Lock()
+			a, ok := w.running[h.TaskID]
+			w.mu.Unlock()
+			if ok && a.held == h {
+				a.cancel(errLeaseLost)
 			}
 		}
 	}
 }
 
-// dispatchOne assigns at most one task. It reports whether it assigned one.
-func (p *Pool) dispatchOne(ctx context.Context) (bool, error) {
-	pending, err := p.store.Pending(ctx)
-	if err != nil {
-		return false, fmt.Errorf("read pending: %w", err)
-	}
-	if len(pending) == 0 {
-		return false, nil
-	}
-
-	loads, err := p.store.LoadByWorker(ctx)
-	if err != nil {
-		return false, fmt.Errorf("read worker load: %w", err)
-	}
-
-	p.mu.RLock()
-	sched := p.sched
-	p.mu.RUnlock()
-
-	decision, ok := sched.Select(pending, p.snapshot(loads))
-	if !ok {
-		return false, nil
-	}
-
-	n := p.node(decision.WorkerID)
-	if n == nil {
-		return false, nil
-	}
-	// Guard: the algorithms already refuse to overfill a worker, but the
-	// pool does not take that on trust.
-	if loads[n.id] >= workerCapacity {
-		return false, nil
-	}
-
-	// Claim the task before handing it over, so a second dispatch pass can
-	// never see it as PENDING and assign it twice. Recording the algorithm
-	// here is what makes the three of them comparable afterwards.
-	algorithm := sched.Name()
-	if _, err := p.store.Update(ctx, decision.TaskID, func(t *task.Task) {
-		t.State = task.StateDispatched
-		t.WorkerID = n.id
-		t.Algorithm = algorithm
-	}); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return false, nil // deleted between Pending() and now
-		}
-		return false, fmt.Errorf("claim %s: %w", decision.TaskID, err)
-	}
-
+// waitFor waits for wg for at most d, reporting whether it finished.
+func waitFor(wg *sync.WaitGroup, d time.Duration) bool {
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
 	select {
-	case n.inbox <- decision.TaskID:
-		return true, nil
-	default:
-		// Worker queue is full: put the task back so another pass retries it.
-		if _, err := p.store.Update(ctx, decision.TaskID, func(t *task.Task) {
-			t.State = task.StatePending
-			t.WorkerID = ""
-		}); err != nil && !errors.Is(err, store.ErrNotFound) {
-			return false, fmt.Errorf("release %s: %w", decision.TaskID, err)
-		}
-		return false, nil
-	}
-}
-
-// snapshot builds the scheduler's view of the workers, ordered by ID.
-func (p *Pool) snapshot(load map[string]int) []scheduler.Worker {
-	ws := make([]scheduler.Worker, 0, len(p.nodes))
-	for _, n := range p.nodes {
-		ws = append(ws, scheduler.Worker{ID: n.id, Load: load[n.id], Capacity: workerCapacity})
-	}
-	sort.Slice(ws, func(i, j int) bool { return ws[i].ID < ws[j].ID })
-	return ws
-}
-
-func (p *Pool) node(id string) *node {
-	for _, n := range p.nodes {
-		if n.id == id {
-			return n
-		}
-	}
-	return nil
-}
-
-// runWorker is one worker: take a task ID, run it, record the outcome.
-func (p *Pool) runWorker(n *node) {
-	defer p.wg.Done()
-	for {
-		select {
-		case <-p.stop:
-			return
-		case id := <-n.inbox:
-			p.execute(n, id)
-		}
-	}
-}
-
-func (p *Pool) execute(n *node, id string) {
-	ctx := context.Background()
-
-	t, err := p.store.Update(ctx, id, func(t *task.Task) { t.State = task.StateRunning })
-	if err != nil {
-		if !errors.Is(err, store.ErrNotFound) { // deleted while queued: not an error
-			log.Printf("start %s: %v", id, err)
-		}
-		return
-	}
-
-	n.mu.Lock()
-	n.current = id
-	n.mu.Unlock()
-
-	result, runErr := p.do(t)
-
-	n.mu.Lock()
-	n.current = ""
-	n.done++
-	n.mu.Unlock()
-
-	if _, err := p.store.Update(ctx, id, func(t *task.Task) {
-		if runErr != nil {
-			t.State = task.StateFailed
-			t.Error = runErr.Error()
-			return
-		}
-		t.State = task.StateCompleted
-		t.Result = result
-	}); err != nil && !errors.Is(err, store.ErrNotFound) {
-		log.Printf("finish %s: %v", id, err)
-	}
-}
-
-// do is the stand-in for real work: it takes a variable amount of time, and
-// fails on purpose when the payload starts with "fail" so the FAILED branch
-// of the lifecycle is demonstrable.
-func (p *Pool) do(t task.Task) (string, error) {
-	p.rmu.Lock()
-	d := time.Duration(400+p.rnd.Intn(1200)) * time.Millisecond
-	p.rmu.Unlock()
-
-	select {
-	case <-p.stop:
-		return "", errors.New("coordinator shutting down")
+	case <-done:
+		return true
 	case <-time.After(d):
+		return false
 	}
-
-	if strings.HasPrefix(strings.ToLower(t.Payload), "fail") {
-		return "", fmt.Errorf("payload rejected by %s", t.ID)
-	}
-	return fmt.Sprintf("processed %d bytes in %s", len(t.Payload), d.Round(time.Millisecond)), nil
 }

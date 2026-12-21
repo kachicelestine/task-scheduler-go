@@ -2,9 +2,9 @@ package store
 
 import (
 	"context"
-	_ "embed"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -13,102 +13,151 @@ import (
 	"github.com/kachicelestine/task-scheduler-go/internal/task"
 )
 
-// schemaSQL is applied on every start-up. Every statement in it is
-// idempotent, so this doubles as the migration: there is nothing to run by
-// hand and no way for the code and the schema to drift apart.
-//
-//go:embed schema.sql
-var schemaSQL string
-
-// DefaultDSN is where the coordinator looks for PostgreSQL unless told
-// otherwise by -dsn or the DATABASE_URL environment variable.
+// DefaultDSN is where processes look for PostgreSQL unless told otherwise
+// by -dsn or the DATABASE_URL environment variable.
 const DefaultDSN = "postgres://postgres:postgres@localhost:5432/scheduler?sslmode=disable"
 
-// opTimeout caps any single database call. A scheduling loop that blocks
-// forever on a database is worse than one that logs an error and retries.
+// opTimeout caps any single database call. A loop that blocks forever on a
+// database is worse than one that logs an error and tries again.
 const opTimeout = 5 * time.Second
 
-// taskColumns is the projection every task query shares. NULL is mapped to
-// the empty string here rather than in Go, so scanning never needs a
-// sql.NullString.
+// taskColumns is the projection every task query shares. NULL text becomes
+// the empty string here rather than in Go; the two nullable times are
+// scanned into pointers.
 const taskColumns = `id, name, payload, priority, state,
 	coalesce(worker_id, ''), coalesce(algorithm, ''),
-	coalesce(result, ''), coalesce(error, ''), created_at, updated_at`
+	coalesce(result, ''), coalesce(error, ''),
+	attempts, max_attempts, coalesce(last_error, ''), fence,
+	retry_at, lease_expires_at, created_at, updated_at`
 
-// Postgres stores tasks in PostgreSQL: current state in `tasks`, history in
-// the append-only `task_events`, and the worker registry in `workers`.
+// Durations go to SQL as whole microseconds and come back as intervals:
+// `$n::bigint * interval '1 microsecond'`.
+func micros(d time.Duration) int64 { return d.Microseconds() }
+
+// Postgres keeps everything in PostgreSQL. It is safe to share between
+// goroutines, and between processes: every coordinator and worker opens its
+// own, and they coordinate through nothing else.
 type Postgres struct {
 	pool *pgxpool.Pool
 	name string
+
+	// Wake-ups travel on two NOTIFY channels named after the schema, so that
+	// separate schemas in one database (the tests use one each) do not wake
+	// each other.
+	chDispatch, chChange string
+	wake                 hub
+	ctx                  context.Context // ends at Close; the listener runs until then
+	stop                 context.CancelFunc
+	listening            sync.WaitGroup
 }
 
-// OpenPostgres connects to dsn, applies the schema, and returns a ready store.
+// OpenPostgres connects to dsn, brings the schema up to date, and returns a
+// ready store.
 func OpenPostgres(ctx context.Context, dsn string) (*Postgres, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("parse dsn: %w", err)
 	}
-
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("connect: %w", err)
 	}
+	where := fmt.Sprintf("%s@%s:%d", cfg.ConnConfig.Database, cfg.ConnConfig.Host, cfg.ConnConfig.Port)
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
-		return nil, fmt.Errorf("connect to %s: %w", describe(cfg.ConnConfig), err)
+		return nil, fmt.Errorf("connect to %s: %w", where, err)
 	}
-	if err := applySchema(ctx, dsn); err != nil {
+	if _, err := Migrate(ctx, dsn); err != nil {
 		pool.Close()
 		return nil, err
 	}
-	return &Postgres{pool: pool, name: "postgres (" + describe(cfg.ConnConfig) + ")"}, nil
-}
-
-func describe(c *pgx.ConnConfig) string {
-	return fmt.Sprintf("%s@%s:%d", c.Database, c.Host, c.Port)
-}
-
-// applySchema runs schema.sql. It uses its own connection in simple-protocol
-// mode because the extended protocol refuses to send several statements in
-// one round trip.
-func applySchema(ctx context.Context, dsn string) error {
-	cfg, err := pgx.ParseConfig(dsn)
-	if err != nil {
-		return fmt.Errorf("parse dsn: %w", err)
+	var schema string
+	if err := pool.QueryRow(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
+		pool.Close()
+		return nil, err
 	}
-	cfg.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
-
-	conn, err := pgx.ConnectConfig(ctx, cfg)
-	if err != nil {
-		return fmt.Errorf("connect for migration: %w", err)
+	p := &Postgres{pool: pool, name: "postgres (" + where + ")",
+		chDispatch: schema + ".dispatch", chChange: schema + ".change"}
+	p.ctx, p.stop = context.WithCancel(context.Background())
+	p.wake.onFirst = func() {
+		p.listening.Add(1)
+		go p.listen()
 	}
-	defer conn.Close(ctx)
-
-	if _, err := conn.Exec(ctx, schemaSQL); err != nil {
-		return fmt.Errorf("apply schema: %w", err)
-	}
-	return nil
+	return p, nil
 }
 
 func (p *Postgres) Backend() string { return p.name }
 
-func (p *Postgres) Close() error { p.pool.Close(); return nil }
-
-// null converts Go's empty string to SQL NULL, which is what the CHECK
-// constraints in schema.sql are written against.
-func null(s string) any {
-	if s == "" {
-		return nil
-	}
-	return s
+func (p *Postgres) Close() error {
+	p.stop()
+	p.listening.Wait()
+	p.pool.Close()
+	return nil
 }
 
-type scanner interface{ Scan(dest ...any) error }
+// WakeOnDispatch implements Waker.
+func (p *Postgres) WakeOnDispatch(ctx context.Context, workerID string) <-chan struct{} {
+	return p.wake.subscribe(ctx, workerID)
+}
 
-func scanTask(row scanner) (task.Task, error) {
+// WakeOnChange implements Waker.
+func (p *Postgres) WakeOnChange(ctx context.Context) <-chan struct{} {
+	return p.wake.subscribe(ctx, "")
+}
+
+// listen holds one connection out of the pool in LISTEN mode and fans its
+// notifications out to subscribers, reconnecting until the store is closed.
+func (p *Postgres) listen() {
+	defer p.listening.Done()
+	for p.ctx.Err() == nil {
+		_ = p.listenOnce()
+		select {
+		case <-p.ctx.Done():
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (p *Postgres) listenOnce() error {
+	pc, err := p.pool.Acquire(p.ctx)
+	if err != nil {
+		return err
+	}
+	conn := pc.Hijack() // a listening connection must not go back to the pool
+	defer conn.Close(context.Background())
+	for _, ch := range []string{p.chDispatch, p.chChange} {
+		if _, err := conn.Exec(p.ctx, "LISTEN "+pgx.Identifier{ch}.Sanitize()); err != nil {
+			return err
+		}
+	}
+	// Anything sent before LISTEN took effect was missed: wake everyone once.
+	p.wake.wakeAll()
+	for {
+		n, err := conn.WaitForNotification(p.ctx)
+		if err != nil {
+			return err
+		}
+		if n.Channel == p.chDispatch {
+			p.wake.wakeWorker(n.Payload)
+		} else {
+			p.wake.wakeChange()
+		}
+	}
+}
+
+func scanTask(row pgx.Row) (task.Task, error) {
 	var t task.Task
+	var retryAt, leaseAt *time.Time
 	err := row.Scan(&t.ID, &t.Name, &t.Payload, &t.Priority, &t.State,
-		&t.WorkerID, &t.Algorithm, &t.Result, &t.Error, &t.CreatedAt, &t.UpdatedAt)
+		&t.WorkerID, &t.Algorithm, &t.Result, &t.Error,
+		&t.Attempts, &t.MaxAttempts, &t.LastError, &t.Fence,
+		&retryAt, &leaseAt, &t.CreatedAt, &t.UpdatedAt)
+	if retryAt != nil {
+		t.RetryAt = *retryAt
+	}
+	if leaseAt != nil {
+		t.LeaseExpiresAt = *leaseAt
+	}
 	return t, err
 }
 
@@ -116,37 +165,70 @@ func timeout(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, opTimeout)
 }
 
-func (p *Postgres) Create(ctx context.Context, name, payload string, priority int) (task.Task, error) {
+func (p *Postgres) tx(ctx context.Context, fn func(context.Context, pgx.Tx) error) error {
+	ctx, cancel := timeout(ctx)
+	defer cancel()
+	return pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error { return fn(ctx, tx) })
+}
+
+func (p *Postgres) tasks(ctx context.Context, q string, args ...any) ([]task.Task, error) {
+	ctx, cancel := timeout(ctx)
+	defer cancel()
+	rows, err := p.pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (task.Task, error) { return scanTask(r) })
+}
+
+// checkTerm is the fence on leadership. It runs first in every scheduling
+// transaction and holds a share lock on the leader row until that
+// transaction ends. A takeover must update the row, so it waits for this
+// transaction to finish; once it has, this term's epoch no longer matches
+// and the deposed leader's next transaction stops here.
+func checkTerm(ctx context.Context, tx pgx.Tx, term Term) error {
+	var ok bool
+	err := tx.QueryRow(ctx, `SELECT true FROM leader
+		WHERE holder = $1 AND epoch = $2 AND expires_at > now() FOR SHARE`,
+		term.Holder, term.Epoch).Scan(&ok)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotLeader
+	}
+	return err
+}
+
+// --- clients ---
+
+func (p *Postgres) Create(ctx context.Context, nt NewTask) (task.Task, error) {
+	nt, err := nt.normalized()
+	if err != nil {
+		return task.Task{}, err
+	}
 	ctx, cancel := timeout(ctx)
 	defer cancel()
 
-	tx, err := p.pool.Begin(ctx)
-	if err != nil {
-		return task.Task{}, err
-	}
-	defer tx.Rollback(ctx)
-
-	// The printable id and the ordering key come from a single nextval, so
-	// they can never disagree.
-	const q = `WITH n AS (SELECT nextval('task_id_seq') AS seq)
-		INSERT INTO tasks (id, seq, name, payload, priority, state)
-		SELECT 'task-' || lpad(n.seq::text, 6, '0'), n.seq, $1, $2, $3, 'PENDING' FROM n
-		RETURNING ` + taskColumns
-
-	t, err := scanTask(tx.QueryRow(ctx, q, name, payload, priority))
+	// The printable id and the ordering key come from one nextval, so they
+	// can never disagree; the task and its first event are one statement.
+	const q = `WITH n AS (SELECT nextval('task_id_seq') AS seq),
+		t AS (
+			INSERT INTO tasks (id, seq, name, payload, priority, state, max_attempts)
+			SELECT 'task-' || lpad(n.seq::text, 6, '0'), n.seq, $1::text, $2::text, $3::int, 'PENDING', $4::int FROM n
+			RETURNING *
+		), e AS (
+			INSERT INTO task_events (task_id, to_state, detail)
+			SELECT id, 'PENDING', 'submitted' FROM t
+		)
+		SELECT ` + taskColumns + ` FROM t, LATERAL (SELECT pg_notify($5, '')) n`
+	t, err := scanTask(p.pool.QueryRow(ctx, q, nt.Name, nt.Payload, nt.Priority, nt.MaxAttempts, p.chChange))
 	if err != nil {
 		return task.Task{}, fmt.Errorf("insert task: %w", err)
 	}
-	if err := appendEvent(ctx, tx, t, "", task.StatePending, "submitted"); err != nil {
-		return task.Task{}, err
-	}
-	return t, tx.Commit(ctx)
+	return t, nil
 }
 
 func (p *Postgres) Get(ctx context.Context, id string) (task.Task, error) {
 	ctx, cancel := timeout(ctx)
 	defer cancel()
-
 	t, err := scanTask(p.pool.QueryRow(ctx, `SELECT `+taskColumns+` FROM tasks WHERE id = $1`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return task.Task{}, ErrNotFound
@@ -154,231 +236,567 @@ func (p *Postgres) Get(ctx context.Context, id string) (task.Task, error) {
 	return t, err
 }
 
-// Update reads the row, applies mutate, writes it back and records the
-// transition -- all inside one transaction, with the row locked. Two
-// dispatch passes therefore cannot claim the same task.
-func (p *Postgres) Update(ctx context.Context, id string, mutate func(*task.Task)) (task.Task, error) {
+func (p *Postgres) List(ctx context.Context, opt ListOptions) ([]task.Task, error) {
+	limit := opt.Limit
+	if limit <= 0 {
+		limit = 500
+	}
+	return p.tasks(ctx, `SELECT `+taskColumns+` FROM tasks
+		WHERE $1 = '' OR state = $1 ORDER BY seq DESC LIMIT $2`, string(opt.State), limit)
+}
+
+func (p *Postgres) Counts(ctx context.Context) (map[task.State]int, error) {
 	ctx, cancel := timeout(ctx)
 	defer cancel()
-
-	tx, err := p.pool.Begin(ctx)
+	rows, err := p.pool.Query(ctx, `SELECT state, count(*) FROM tasks GROUP BY state`)
 	if err != nil {
-		return task.Task{}, err
+		return nil, err
 	}
-	defer tx.Rollback(ctx)
-
-	current, err := scanTask(tx.QueryRow(ctx,
-		`SELECT `+taskColumns+` FROM tasks WHERE id = $1 FOR UPDATE`, id))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return task.Task{}, ErrNotFound
-	}
-	if err != nil {
-		return task.Task{}, err
-	}
-
-	before := current.State
-	updated := current
-	mutate(&updated)
-
-	// The lifecycle timestamps are set from the transition itself rather than
-	// by the caller, so they cannot be forgotten or faked. They are what the
-	// reporting views measure wait time and run time from.
-	const q = `UPDATE tasks SET
-			name = $2, payload = $3, priority = $4, state = $5,
-			worker_id = $6, algorithm = $7, result = $8, error = $9,
-			updated_at = now(),
-			dispatched_at = CASE WHEN $5 = 'DISPATCHED' THEN now()
-			                     WHEN $5 = 'PENDING'    THEN NULL
-			                     ELSE dispatched_at END,
-			started_at    = CASE WHEN $5 = 'RUNNING' THEN now()
-			                     WHEN $5 = 'PENDING' THEN NULL
-			                     ELSE started_at END,
-			finished_at   = CASE WHEN $5 IN ('COMPLETED','FAILED') THEN now()
-			                     ELSE finished_at END
-		WHERE id = $1
-		RETURNING ` + taskColumns
-
-	out, err := scanTask(tx.QueryRow(ctx, q, id, updated.Name, updated.Payload,
-		updated.Priority, string(updated.State), null(updated.WorkerID),
-		null(updated.Algorithm), null(updated.Result), null(updated.Error)))
-	if err != nil {
-		return task.Task{}, fmt.Errorf("update task: %w", err)
-	}
-
-	if out.State != before {
-		detail := out.Error
-		if out.State == task.StateCompleted {
-			detail = out.Result
+	defer rows.Close()
+	out := make(map[task.State]int)
+	for rows.Next() {
+		var s task.State
+		var n int
+		if err := rows.Scan(&s, &n); err != nil {
+			return nil, err
 		}
-		if err := appendEvent(ctx, tx, out, before, out.State, detail); err != nil {
-			return task.Task{}, err
-		}
+		out[s] = n
 	}
-	return out, tx.Commit(ctx)
+	return out, rows.Err()
 }
 
 func (p *Postgres) Delete(ctx context.Context, id string) error {
 	ctx, cancel := timeout(ctx)
 	defer cancel()
 
-	tx, err := p.pool.Begin(ctx)
+	// The ledger keeps the record though the task is gone, which is why
+	// task_events carries no foreign key to tasks.
+	const q = `WITH d AS (
+			DELETE FROM tasks WHERE id = $1
+			RETURNING id, state, worker_id, algorithm, fence
+		)
+		INSERT INTO task_events (task_id, from_state, to_state, worker_id, algorithm, fence, detail)
+		SELECT id, state, 'DELETED', worker_id, algorithm, fence, 'deleted by client' FROM d`
+	tag, err := p.pool.Exec(ctx, q, id)
 	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-
-	current, err := scanTask(tx.QueryRow(ctx,
-		`SELECT `+taskColumns+` FROM tasks WHERE id = $1 FOR UPDATE`, id))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrNotFound
-	}
-	if err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `DELETE FROM tasks WHERE id = $1`, id); err != nil {
 		return fmt.Errorf("delete task: %w", err)
 	}
-	// The ledger keeps the record even though the task is gone. This is the
-	// reason task_events carries no foreign key to tasks.
-	if err := appendEvent(ctx, tx, current, current.State, task.StateDeleted, "deleted by client"); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
-}
-
-func appendEvent(ctx context.Context, tx pgx.Tx, t task.Task, from, to task.State, detail string) error {
-	const q = `INSERT INTO task_events (task_id, from_state, to_state, worker_id, algorithm, detail)
-		VALUES ($1, $2, $3, $4, $5, $6)`
-	_, err := tx.Exec(ctx, q, t.ID, null(string(from)), string(to),
-		null(t.WorkerID), null(t.Algorithm), null(detail))
-	if err != nil {
-		return fmt.Errorf("append event: %w", err)
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
 	}
 	return nil
-}
-
-func (p *Postgres) List(ctx context.Context) ([]task.Task, error) {
-	return p.query(ctx, `SELECT `+taskColumns+` FROM tasks ORDER BY seq`)
-}
-
-func (p *Postgres) Pending(ctx context.Context) ([]task.Task, error) {
-	return p.query(ctx, `SELECT `+taskColumns+` FROM tasks WHERE state = 'PENDING' ORDER BY seq`)
-}
-
-func (p *Postgres) query(ctx context.Context, q string, args ...any) ([]task.Task, error) {
-	ctx, cancel := timeout(ctx)
-	defer cancel()
-
-	rows, err := p.pool.Query(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	out := make([]task.Task, 0, 16)
-	for rows.Next() {
-		t, err := scanTask(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, t)
-	}
-	return out, rows.Err()
-}
-
-func (p *Postgres) LoadByWorker(ctx context.Context) (map[string]int, error) {
-	ctx, cancel := timeout(ctx)
-	defer cancel()
-
-	const q = `SELECT worker_id, count(*) FROM tasks
-		WHERE worker_id IS NOT NULL AND state IN ('DISPATCHED','RUNNING')
-		GROUP BY worker_id`
-
-	rows, err := p.pool.Query(ctx, q)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	load := make(map[string]int)
-	for rows.Next() {
-		var id string
-		var n int
-		if err := rows.Scan(&id, &n); err != nil {
-			return nil, err
-		}
-		load[id] = n
-	}
-	return load, rows.Err()
 }
 
 func (p *Postgres) Events(ctx context.Context, taskID string) ([]task.Event, error) {
 	ctx, cancel := timeout(ctx)
 	defer cancel()
 
-	const q = `SELECT id, task_id, coalesce(from_state,''), to_state,
-			coalesce(worker_id,''), coalesce(algorithm,''), coalesce(detail,''), at
-		FROM task_events WHERE task_id = $1 ORDER BY id`
-
-	rows, err := p.pool.Query(ctx, q, taskID)
+	rows, err := p.pool.Query(ctx, `SELECT id, task_id, coalesce(from_state, ''), to_state,
+			coalesce(worker_id, ''), coalesce(algorithm, ''), coalesce(fence, 0),
+			coalesce(epoch, 0), coalesce(detail, ''), at
+		FROM task_events WHERE task_id = $1 ORDER BY id`, taskID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	out := make([]task.Event, 0, 8)
-	for rows.Next() {
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (task.Event, error) {
 		var e task.Event
-		if err := rows.Scan(&e.Seq, &e.TaskID, &e.From, &e.To,
-			&e.WorkerID, &e.Algorithm, &e.Detail, &e.At); err != nil {
-			return nil, err
-		}
-		out = append(out, e)
-	}
-	return out, rows.Err()
+		err := r.Scan(&e.Seq, &e.TaskID, &e.From, &e.To, &e.WorkerID, &e.Algorithm,
+			&e.Fence, &e.Epoch, &e.Detail, &e.At)
+		return e, err
+	})
 }
+
+func (p *Postgres) Retry(ctx context.Context, id string) (task.Task, error) {
+	ctx, cancel := timeout(ctx)
+	defer cancel()
+
+	const q = `WITH r AS (
+			UPDATE tasks SET state = 'PENDING', attempts = 0, error = NULL, worker_id = NULL,
+				retry_at = NULL, dispatched_at = NULL, started_at = NULL, finished_at = NULL,
+				updated_at = now()
+			WHERE id = $1 AND state = 'FAILED'
+			RETURNING *
+		), e AS (
+			INSERT INTO task_events (task_id, from_state, to_state, fence, detail)
+			SELECT id, 'FAILED', 'PENDING', fence, 'retried by client' FROM r
+		)
+		SELECT ` + taskColumns + ` FROM r, LATERAL (SELECT pg_notify($2, '')) n`
+	t, err := scanTask(p.pool.QueryRow(ctx, q, id, p.chChange))
+	if errors.Is(err, pgx.ErrNoRows) {
+		if _, err := p.Get(ctx, id); err != nil {
+			return task.Task{}, err
+		}
+		return task.Task{}, ErrNotRetryable
+	}
+	return t, err
+}
+
+// --- coordinators ---
+
+func (p *Postgres) Lead(ctx context.Context, id string, ttl time.Duration) (Term, error) {
+	ctx, cancel := timeout(ctx)
+	defer cancel()
+
+	// One statement: take the lease if it has run out, or renew it if it is
+	// ours. The epoch rises whenever the lease had lapsed, even back to the
+	// same holder, because anything that holder did under the old epoch may
+	// already have been refused. Two coordinators racing for an expired
+	// lease both match the WHERE; the second waits on the row lock, re-reads
+	// the row, finds it live and held by the first, and updates nothing.
+	const q = `WITH won AS (
+			UPDATE leader l SET
+				epoch = CASE WHEN l.holder = $1 AND l.expires_at > now()
+				             THEN l.epoch ELSE l.epoch + 1 END,
+				term_began_at = CASE WHEN l.holder = $1 AND l.expires_at > now()
+				                     THEN l.term_began_at ELSE now() END,
+				holder = $1,
+				expires_at = now() + $2::bigint * interval '1 microsecond'
+			WHERE l.id AND (l.holder = $1 OR l.expires_at <= now())
+			RETURNING l.holder, l.epoch, l.algorithm, l.term_began_at, l.expires_at
+		), term AS (
+			INSERT INTO leader_terms (epoch, holder, began_at, expires_at)
+			SELECT epoch, holder, term_began_at, expires_at FROM won
+			ON CONFLICT (epoch) DO UPDATE SET expires_at = EXCLUDED.expires_at
+		)
+		SELECT holder, epoch, algorithm, expires_at FROM won`
+
+	var t Term
+	err := p.pool.QueryRow(ctx, q, id, micros(ttl)).Scan(&t.Holder, &t.Epoch, &t.Algorithm, &t.ExpiresAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		current, err := p.currentTerm(ctx)
+		if err != nil {
+			return Term{}, err
+		}
+		return current, ErrNotLeader
+	}
+	return t, err
+}
+
+// currentTerm reads the leader row; Holder is empty when the lease has run out.
+func (p *Postgres) currentTerm(ctx context.Context) (Term, error) {
+	var t Term
+	var expires *time.Time
+	err := p.pool.QueryRow(ctx, `SELECT
+			coalesce(CASE WHEN expires_at > now() THEN holder END, ''), epoch, algorithm,
+			CASE WHEN expires_at > now() THEN expires_at END
+		FROM leader`).Scan(&t.Holder, &t.Epoch, &t.Algorithm, &expires)
+	if expires != nil {
+		t.ExpiresAt = *expires
+	}
+	return t, err
+}
+
+func (p *Postgres) Resign(ctx context.Context, id string) error {
+	ctx, cancel := timeout(ctx)
+	defer cancel()
+
+	const q = `WITH r AS (
+			UPDATE leader SET expires_at = now()
+			WHERE holder = $1 AND expires_at > now()
+			RETURNING epoch
+		)
+		UPDATE leader_terms t SET expires_at = now(), resigned = true
+		FROM r WHERE t.epoch = r.epoch`
+	_, err := p.pool.Exec(ctx, q, id)
+	return err
+}
+
+func (p *Postgres) Announce(ctx context.Context, id, addr string) error {
+	ctx, cancel := timeout(ctx)
+	defer cancel()
+	_, err := p.pool.Exec(ctx, `INSERT INTO coordinators (id, addr) VALUES ($1, $2)
+		ON CONFLICT (id) DO UPDATE SET addr = EXCLUDED.addr, last_seen = now()`, id, addr)
+	return err
+}
+
+func (p *Postgres) Cluster(ctx context.Context, seenWithin time.Duration) (Cluster, error) {
+	ctx, cancel := timeout(ctx)
+	defer cancel()
+
+	var c Cluster
+	var err error
+	if c.Leader, err = p.currentTerm(ctx); err != nil {
+		return Cluster{}, err
+	}
+	rows, err := p.pool.Query(ctx, `SELECT id, addr, started_at, last_seen FROM coordinators
+		WHERE last_seen > now() - $1::bigint * interval '1 microsecond' ORDER BY id`, micros(seenWithin))
+	if err != nil {
+		return Cluster{}, err
+	}
+	c.Coordinators, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (Coordinator, error) {
+		var co Coordinator
+		err := r.Scan(&co.ID, &co.Addr, &co.StartedAt, &co.LastSeen)
+		return co, err
+	})
+	return c, err
+}
+
+func (p *Postgres) SetAlgorithm(ctx context.Context, name string) error {
+	ctx, cancel := timeout(ctx)
+	defer cancel()
+	_, err := p.pool.Exec(ctx, `UPDATE leader SET algorithm = $1`, name)
+	return err
+}
+
+// --- the leader ---
+
+func (p *Postgres) Dispatchable(ctx context.Context, limit int, byPriority bool) ([]task.Task, error) {
+	order := "seq"
+	if byPriority {
+		order = "priority DESC, seq"
+	}
+	return p.tasks(ctx, `SELECT `+taskColumns+` FROM tasks
+		WHERE state = 'PENDING' AND (retry_at IS NULL OR retry_at <= now())
+		ORDER BY `+order+` LIMIT $1`, limit)
+}
+
+func (p *Postgres) Workers(ctx context.Context) ([]Worker, error) {
+	ctx, cancel := timeout(ctx)
+	defer cancel()
+
+	rows, err := p.pool.Query(ctx, `SELECT w.id, w.capacity, count(t.id), w.state, w.last_heartbeat
+		FROM workers w
+		LEFT JOIN tasks t ON t.worker_id = w.id AND t.state IN ('DISPATCHED','RUNNING')
+		GROUP BY w.id ORDER BY w.id`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Worker, error) {
+		var w Worker
+		err := r.Scan(&w.ID, &w.Capacity, &w.Load, &w.State, &w.LastHeartbeat)
+		return w, err
+	})
+}
+
+func (p *Postgres) Dispatch(ctx context.Context, term Term, as []Assignment, claimTTL time.Duration) (int, error) {
+	if len(as) == 0 {
+		return 0, nil
+	}
+	ids := make([]string, len(as))
+	workers := make([]string, len(as))
+	for i, a := range as {
+		ids[i], workers[i] = a.TaskID, a.WorkerID
+	}
+
+	// The whole batch is one statement: every assignment whose task is
+	// still PENDING and whose worker is still ALIVE is applied, with a new
+	// fence and a claim deadline, and its event written alongside.
+	const q = `WITH a AS (
+			SELECT * FROM unnest($1::text[], $2::text[]) AS a(task_id, worker_id)
+		), d AS (
+			UPDATE tasks t SET state = 'DISPATCHED', worker_id = a.worker_id, algorithm = $3,
+				fence = t.fence + 1,
+				lease_expires_at = now() + $4::bigint * interval '1 microsecond',
+				retry_at = NULL, dispatched_at = now(), started_at = NULL, updated_at = now()
+			FROM a
+			WHERE t.id = a.task_id AND t.state = 'PENDING'
+			  AND (t.retry_at IS NULL OR t.retry_at <= now())
+			  AND EXISTS (SELECT 1 FROM workers w WHERE w.id = a.worker_id AND w.state = 'ALIVE')
+			RETURNING t.id, t.worker_id, t.algorithm, t.fence
+		), e AS (
+			INSERT INTO task_events (task_id, from_state, to_state, worker_id, algorithm, fence, epoch)
+			SELECT id, 'PENDING', 'DISPATCHED', worker_id, algorithm, fence, $5::bigint FROM d
+			RETURNING worker_id
+		)
+		SELECT (SELECT count(*) FROM e),
+		       (SELECT count(*) FROM (SELECT DISTINCT worker_id FROM e) w,
+		                             LATERAL (SELECT pg_notify($6, w.worker_id)) n)`
+
+	var n, woken int
+	err := p.tx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		if err := checkTerm(ctx, tx, term); err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, q, ids, workers, term.Algorithm, micros(claimTTL), term.Epoch, p.chDispatch).
+			Scan(&n, &woken)
+	})
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+func (p *Postgres) Reap(ctx context.Context, term Term, deadAfter time.Duration, retry Retry) (Reaped, error) {
+	// Rows are taken FOR UPDATE SKIP LOCKED: a task some worker is
+	// completing or renewing right now is left for the next pass, so the
+	// reaper never waits on a worker and cannot deadlock with one.
+
+	// Workers that have gone quiet. A worker heartbeating at this moment
+	// holds its row; it is skipped, and is evidently not dead.
+	const lost = `WITH s AS (
+			SELECT id FROM workers
+			WHERE state = 'ALIVE' AND last_heartbeat <= now() - $1::bigint * interval '1 microsecond'
+			ORDER BY id FOR UPDATE SKIP LOCKED
+		), d AS (
+			UPDATE workers w SET state = 'DEAD' FROM s WHERE w.id = s.id RETURNING w.id
+		)
+		SELECT count(*) FROM d`
+
+	// Dispatches nobody started: the claim deadline passed, or the worker
+	// is no longer ALIVE. No attempt was begun, so none is charged.
+	const unclaimed = `WITH s AS (
+			SELECT t.id, t.worker_id, coalesce(w.state, 'UNKNOWN') AS worker_state
+			FROM tasks t LEFT JOIN workers w ON w.id = t.worker_id
+			WHERE t.state = 'DISPATCHED'
+			  AND (t.lease_expires_at <= now() OR w.state IS DISTINCT FROM 'ALIVE')
+			ORDER BY t.id FOR UPDATE OF t SKIP LOCKED
+		), r AS (
+			UPDATE tasks t SET state = 'PENDING', worker_id = NULL, lease_expires_at = NULL,
+				dispatched_at = NULL, updated_at = now()
+			FROM s WHERE t.id = s.id
+			RETURNING t.id, s.worker_id, s.worker_state, t.algorithm, t.fence
+		), e AS (
+			INSERT INTO task_events (task_id, from_state, to_state, worker_id, algorithm, fence, epoch, detail)
+			SELECT id, 'DISPATCHED', 'PENDING', worker_id, algorithm, fence, $1::bigint,
+				CASE WHEN worker_state = 'ALIVE' THEN 'not claimed before the claim deadline'
+				     ELSE 'returned unclaimed: worker is ' || worker_state END
+			FROM r
+		)
+		SELECT count(*) FROM r`
+
+	// Attempts whose run lease ran out: the worker died, hung, or lost the
+	// database. Back to PENDING after a backoff while attempts remain;
+	// otherwise dead-lettered.
+	const expired = `WITH s AS (
+			SELECT id, worker_id, 'lease expired: worker ' || worker_id || ' stopped renewing it' AS reason
+			FROM tasks
+			WHERE state = 'RUNNING' AND lease_expires_at <= now()
+			ORDER BY id FOR UPDATE SKIP LOCKED
+		), r AS (
+			UPDATE tasks t SET
+				state = CASE WHEN t.attempts < t.max_attempts THEN 'PENDING' ELSE 'FAILED' END,
+				worker_id = CASE WHEN t.attempts < t.max_attempts THEN NULL ELSE t.worker_id END,
+				retry_at = CASE WHEN t.attempts < t.max_attempts THEN now() + retry_delay(t.attempts,
+					$2::bigint * interval '1 microsecond', $3::bigint * interval '1 microsecond') END,
+				error = CASE WHEN t.attempts < t.max_attempts THEN NULL ELSE s.reason END,
+				last_error = s.reason,
+				lease_expires_at = NULL,
+				dispatched_at = CASE WHEN t.attempts < t.max_attempts THEN NULL ELSE t.dispatched_at END,
+				started_at = CASE WHEN t.attempts < t.max_attempts THEN NULL ELSE t.started_at END,
+				finished_at = CASE WHEN t.attempts < t.max_attempts THEN NULL ELSE now() END,
+				updated_at = now()
+			FROM s WHERE t.id = s.id
+			RETURNING t.id, t.state, s.worker_id, t.algorithm, t.fence, t.attempts, t.max_attempts
+		), e AS (
+			INSERT INTO task_events (task_id, from_state, to_state, worker_id, algorithm, fence, epoch, detail)
+			SELECT id, 'RUNNING', state, worker_id, algorithm, fence, $1::bigint,
+				format('lease expired on attempt %s of %s; %s', attempts, max_attempts,
+				       CASE WHEN state = 'PENDING' THEN 'retrying' ELSE 'dead-lettered' END)
+			FROM r
+		)
+		SELECT count(*) FILTER (WHERE state = 'PENDING'), count(*) FILTER (WHERE state = 'FAILED') FROM r`
+
+	var out Reaped
+	err := p.tx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		if err := checkTerm(ctx, tx, term); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, lost, micros(deadAfter)).Scan(&out.WorkersLost); err != nil {
+			return fmt.Errorf("mark lost workers: %w", err)
+		}
+		if err := tx.QueryRow(ctx, unclaimed, term.Epoch).Scan(&out.Unclaimed); err != nil {
+			return fmt.Errorf("reclaim unclaimed dispatches: %w", err)
+		}
+		if err := tx.QueryRow(ctx, expired, term.Epoch, micros(retry.Base), micros(retry.Cap)).
+			Scan(&out.Retried, &out.DeadLettered); err != nil {
+			return fmt.Errorf("reclaim expired leases: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return Reaped{}, err
+	}
+	return out, nil
+}
+
+// --- workers ---
 
 func (p *Postgres) RegisterWorker(ctx context.Context, id string, capacity int) error {
 	ctx, cancel := timeout(ctx)
 	defer cancel()
-
-	const q = `INSERT INTO workers (id, capacity) VALUES ($1, $2)
-		ON CONFLICT (id) DO UPDATE SET capacity = EXCLUDED.capacity, last_heartbeat = now()`
-	_, err := p.pool.Exec(ctx, q, id, capacity)
-	return err
-}
-
-func (p *Postgres) Heartbeat(ctx context.Context, id string) error {
-	ctx, cancel := timeout(ctx)
-	defer cancel()
-
-	_, err := p.pool.Exec(ctx, `UPDATE workers SET last_heartbeat = now() WHERE id = $1`, id)
-	return err
-}
-
-// RequeueOrphans is what makes a coordinator restart safe. Anything that was
-// DISPATCHED or RUNNING when the process died has no worker executing it any
-// more, so it goes back to PENDING and the ledger records why. Phase 3 runs
-// the same recovery when a heartbeat goes stale rather than at start-up.
-func (p *Postgres) RequeueOrphans(ctx context.Context) (int, error) {
-	ctx, cancel := timeout(ctx)
-	defer cancel()
-
-	const q = `WITH orphans AS (
-			SELECT id, state, algorithm FROM tasks WHERE state IN ('DISPATCHED','RUNNING')
-		), requeued AS (
-			UPDATE tasks t SET state = 'PENDING', worker_id = NULL,
-				updated_at = now(), dispatched_at = NULL, started_at = NULL
-			FROM orphans o WHERE t.id = o.id
-			RETURNING t.id, o.state AS from_state, o.algorithm
+	var n int
+	return p.pool.QueryRow(ctx, `WITH w AS (
+			INSERT INTO workers (id, capacity) VALUES ($1, $2)
+			ON CONFLICT (id) DO UPDATE SET capacity = EXCLUDED.capacity,
+				state = 'ALIVE', last_heartbeat = now()
+			RETURNING id
 		)
-		INSERT INTO task_events (task_id, from_state, to_state, algorithm, detail)
-		SELECT id, from_state, 'PENDING', algorithm, 'requeued after coordinator restart'
-		FROM requeued`
+		SELECT count(*) FROM w, LATERAL (SELECT pg_notify($3, '')) n`, id, capacity, p.chChange).Scan(&n)
+}
 
-	tag, err := p.pool.Exec(ctx, q)
-	if err != nil {
-		return 0, fmt.Errorf("requeue orphans: %w", err)
+func (p *Postgres) Heartbeat(ctx context.Context, workerID string, held []Held, runTTL time.Duration) ([]Held, error) {
+	ids := make([]string, len(held))
+	fences := make([]int64, len(held))
+	for i, h := range held {
+		ids[i], fences[i] = h.TaskID, h.Fence
 	}
-	return int(tag.RowsAffected()), nil
+
+	// Renew only what this worker still holds under the fence it was given.
+	// Rows are locked in id order, so two transactions renewing overlapping
+	// sets can never deadlock.
+	const renew = `WITH h AS (
+			SELECT * FROM unnest($2::text[], $3::bigint[]) AS h(id, fence)
+		), s AS (
+			SELECT t.id FROM tasks t JOIN h ON h.id = t.id AND h.fence = t.fence
+			WHERE t.worker_id = $1 AND t.state = 'RUNNING'
+			ORDER BY t.id FOR UPDATE OF t
+		)
+		UPDATE tasks t SET lease_expires_at = now() + $4::bigint * interval '1 microsecond'
+		FROM s WHERE t.id = s.id
+		RETURNING t.id`
+
+	var lost []Held
+	err := p.tx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE workers SET last_heartbeat = now(), state = 'ALIVE'
+			WHERE id = $1`, workerID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrUnknownWorker
+		}
+		if len(held) == 0 {
+			return nil
+		}
+		rows, err := tx.Query(ctx, renew, workerID, ids, fences, micros(runTTL))
+		if err != nil {
+			return err
+		}
+		renewed, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+		ok := make(map[string]bool, len(renewed))
+		for _, id := range renewed {
+			ok[id] = true
+		}
+		for _, h := range held {
+			if !ok[h.TaskID] {
+				lost = append(lost, h)
+			}
+		}
+		return nil
+	})
+	return lost, err
+}
+
+func (p *Postgres) Claim(ctx context.Context, workerID string, max int, runTTL time.Duration) ([]task.Task, error) {
+	if max <= 0 {
+		return nil, nil
+	}
+	const q = `WITH s AS (
+			SELECT id FROM tasks WHERE worker_id = $1 AND state = 'DISPATCHED'
+			ORDER BY seq LIMIT $2 FOR UPDATE SKIP LOCKED
+		), c AS (
+			UPDATE tasks t SET state = 'RUNNING', attempts = t.attempts + 1,
+				lease_expires_at = now() + $3::bigint * interval '1 microsecond',
+				started_at = now(), updated_at = now()
+			FROM s WHERE t.id = s.id
+			RETURNING t.*
+		), e AS (
+			INSERT INTO task_events (task_id, from_state, to_state, worker_id, algorithm, fence, detail)
+			SELECT id, 'DISPATCHED', 'RUNNING', worker_id, algorithm, fence,
+				format('attempt %s of %s', attempts, max_attempts)
+			FROM c
+		)
+		SELECT ` + taskColumns + ` FROM c ORDER BY seq`
+	return p.tasks(ctx, q, workerID, max, micros(runTTL))
+}
+
+func (p *Postgres) Complete(ctx context.Context, workerID string, h Held, result string) error {
+	ctx, cancel := timeout(ctx)
+	defer cancel()
+
+	const q = `WITH c AS (
+			UPDATE tasks SET state = 'COMPLETED', result = $4, error = NULL,
+				lease_expires_at = NULL, finished_at = now(), updated_at = now()
+			WHERE id = $2 AND fence = $3 AND worker_id = $1 AND state = 'RUNNING'
+			RETURNING id, worker_id, algorithm, fence
+		), e AS (
+			INSERT INTO task_events (task_id, from_state, to_state, worker_id, algorithm, fence, detail)
+			SELECT id, 'RUNNING', 'COMPLETED', worker_id, algorithm, fence, $4::text FROM c
+			RETURNING 1
+		)
+		SELECT count(*) FROM e, LATERAL (SELECT pg_notify($5, '')) n`
+	var n int
+	if err := p.pool.QueryRow(ctx, q, workerID, h.TaskID, h.Fence, result, p.chChange).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrLeaseLost
+	}
+	return nil
+}
+
+func (p *Postgres) Fail(ctx context.Context, workerID string, h Held, msg string, retry Retry) (task.State, error) {
+	ctx, cancel := timeout(ctx)
+	defer cancel()
+
+	const q = `WITH f AS (
+			UPDATE tasks SET
+				state = CASE WHEN attempts < max_attempts THEN 'PENDING' ELSE 'FAILED' END,
+				worker_id = CASE WHEN attempts < max_attempts THEN NULL ELSE worker_id END,
+				retry_at = CASE WHEN attempts < max_attempts THEN now() + retry_delay(attempts,
+					$5::bigint * interval '1 microsecond', $6::bigint * interval '1 microsecond') END,
+				error = CASE WHEN attempts < max_attempts THEN NULL ELSE $4 END,
+				last_error = $4,
+				lease_expires_at = NULL,
+				dispatched_at = CASE WHEN attempts < max_attempts THEN NULL ELSE dispatched_at END,
+				started_at = CASE WHEN attempts < max_attempts THEN NULL ELSE started_at END,
+				finished_at = CASE WHEN attempts < max_attempts THEN NULL ELSE now() END,
+				updated_at = now()
+			WHERE id = $2 AND fence = $3 AND worker_id = $1 AND state = 'RUNNING'
+			RETURNING id, state, algorithm, fence, attempts, max_attempts
+		), e AS (
+			INSERT INTO task_events (task_id, from_state, to_state, worker_id, algorithm, fence, detail)
+			SELECT id, 'RUNNING', state, $1::text, algorithm, fence,
+				format('attempt %s of %s failed%s: %s', attempts, max_attempts,
+				       CASE WHEN state = 'FAILED' THEN '; dead-lettered' ELSE '' END, $4::text)
+			FROM f
+			RETURNING to_state
+		)
+		SELECT e.to_state FROM e, LATERAL (SELECT pg_notify($7, '')) n`
+	var to task.State
+	err := p.pool.QueryRow(ctx, q, workerID, h.TaskID, h.Fence, msg, micros(retry.Base), micros(retry.Cap), p.chChange).Scan(&to)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrLeaseLost
+	}
+	return to, err
+}
+
+func (p *Postgres) Leave(ctx context.Context, workerID string) (int, error) {
+	// Everything the worker still holds goes back at once rather than
+	// waiting out its lease. An attempt it had begun is not charged: the
+	// interruption was the worker's doing, not the task's.
+	const release = `WITH s AS (
+			SELECT id, state FROM tasks
+			WHERE worker_id = $1 AND state IN ('DISPATCHED','RUNNING')
+			ORDER BY id FOR UPDATE
+		), r AS (
+			UPDATE tasks t SET state = 'PENDING', worker_id = NULL, lease_expires_at = NULL,
+				attempts = CASE WHEN s.state = 'RUNNING' THEN t.attempts - 1 ELSE t.attempts END,
+				dispatched_at = NULL, started_at = NULL, updated_at = now()
+			FROM s WHERE t.id = s.id
+			RETURNING t.id, s.state AS from_state, t.algorithm, t.fence
+		), e AS (
+			INSERT INTO task_events (task_id, from_state, to_state, worker_id, algorithm, fence, detail)
+			SELECT id, from_state, 'PENDING', $1::text, algorithm, fence,
+				CASE WHEN from_state = 'RUNNING' THEN 'worker left: attempt interrupted, not counted'
+				     ELSE 'worker left before claiming it' END
+			FROM r
+		)
+		SELECT count(*) FROM r`
+
+	var n int
+	err := p.tx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `UPDATE workers SET state = 'LEFT' WHERE id = $1`, workerID); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, release, workerID).Scan(&n); err != nil || n == 0 {
+			return err
+		}
+		_, err := tx.Exec(ctx, `SELECT pg_notify($1, '')`, p.chChange)
+		return err
+	})
+	return n, err
 }
