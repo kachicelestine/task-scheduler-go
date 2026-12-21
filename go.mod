@@ -1,4 +1,4 @@
-module dts
+module github.com/kachicelestine/task-scheduler-go
 
 go 1.25.0
 

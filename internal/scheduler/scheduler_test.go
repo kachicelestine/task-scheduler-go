@@ -3,7 +3,7 @@ package scheduler
 import (
 	"testing"
 
-	"dts/internal/task"
+	"github.com/kachicelestine/task-scheduler-go/internal/task"
 )
 
 func tasks(specs ...[2]int) []task.Task {

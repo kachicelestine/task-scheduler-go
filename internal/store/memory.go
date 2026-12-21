@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"dts/internal/task"
+	"github.com/kachicelestine/task-scheduler-go/internal/task"
 )
 
 // Memory keeps every task in a map behind a mutex. It needs no setup and is

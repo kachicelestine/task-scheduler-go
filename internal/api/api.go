@@ -10,10 +10,10 @@ import (
 	"strings"
 	"time"
 
-	"dts/internal/scheduler"
-	"dts/internal/store"
-	"dts/internal/task"
-	"dts/internal/worker"
+	"github.com/kachicelestine/task-scheduler-go/internal/scheduler"
+	"github.com/kachicelestine/task-scheduler-go/internal/store"
+	"github.com/kachicelestine/task-scheduler-go/internal/task"
+	"github.com/kachicelestine/task-scheduler-go/internal/worker"
 )
 
 //go:embed dashboard.html

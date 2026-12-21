@@ -28,10 +28,10 @@ import (
 	"syscall"
 	"time"
 
-	"dts/internal/api"
-	"dts/internal/scheduler"
-	"dts/internal/store"
-	"dts/internal/worker"
+	"github.com/kachicelestine/task-scheduler-go/internal/api"
+	"github.com/kachicelestine/task-scheduler-go/internal/scheduler"
+	"github.com/kachicelestine/task-scheduler-go/internal/store"
+	"github.com/kachicelestine/task-scheduler-go/internal/worker"
 )
 
 func main() {

@@ -23,7 +23,7 @@ import (
 	"fmt"
 	"sync"
 
-	"dts/internal/task"
+	"github.com/kachicelestine/task-scheduler-go/internal/task"
 )
 
 // Worker is the scheduler's view of a worker: an identity, a current load,

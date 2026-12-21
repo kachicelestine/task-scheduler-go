@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"dts/internal/task"
+	"github.com/kachicelestine/task-scheduler-go/internal/task"
 )
 
 // These tests exercise what only the PostgreSQL backend can do: durable

@@ -7,7 +7,7 @@ import (
 	"sync"
 	"testing"
 
-	"dts/internal/task"
+	"github.com/kachicelestine/task-scheduler-go/internal/task"
 )
 
 // The whole point of the Store interface is that the rest of the program

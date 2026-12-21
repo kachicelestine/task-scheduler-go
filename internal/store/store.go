@@ -23,7 +23,7 @@ import (
 	"context"
 	"errors"
 
-	"dts/internal/task"
+	"github.com/kachicelestine/task-scheduler-go/internal/task"
 )
 
 // ErrNotFound is returned for any operation naming a task that does not exist.
