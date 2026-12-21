@@ -9,6 +9,22 @@ Every hand-off carries a lease and a fencing token, so a process that has
 crashed, paused or been cut off can never overwrite the work of the one
 that replaced it.
 
+```mermaid
+flowchart LR
+    C[clients] -->|REST| A1 & A2 & A3
+    subgraph coord ["coordinators: every one serves the API, one leads"]
+        A1[coordinator]
+        A2[coordinator]
+        A3[coordinator]
+    end
+    A1 & A2 & A3 <-->|"lease, dispatch, recovery"| DB[(PostgreSQL)]
+    DB <-->|"claim, heartbeat, outcome"| W1[worker] & W2[worker] & W3[worker]
+```
+
+Go and PostgreSQL, with [pgx](https://github.com/jackc/pgx) as the only
+direct dependency. The standard library does the rest: HTTP, the
+dashboard, and the tests.
+
 - **Leader election with fencing.** Leadership is a lease row with an
   epoch. Every scheduling transaction re-checks the epoch under a share
   lock, so a deposed leader's writes are refused by the database, not
@@ -181,6 +197,7 @@ cmd/coordinator        API, dashboard and leadership campaign; optional embedded
 cmd/worker             a worker process
 cmd/loadtest           protocol throughput and latency against PostgreSQL
 cmd/bench              compares the scheduling algorithms through the API
+internal/task          the Task entity and the states it moves through
 internal/store         the Store contract; PostgreSQL and in-memory implementations; migrations
 internal/coordinator   the leader's loop: campaign, dispatch, reap
 internal/worker        claim, heartbeat, run, record; drain and self-fencing
