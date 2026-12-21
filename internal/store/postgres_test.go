@@ -243,6 +243,71 @@ func TestTakeoverWaitsForTheDeposedLeadersTransaction(t *testing.T) {
 	}
 }
 
+// TestAPausedTransactionCannotBlockATakeover is the other half of the test
+// above. A leader that stops in the middle of a scheduling transaction (a
+// pause, a partition, a wedged process) never commits, and must not keep the
+// leader row locked for ever: the server ends a transaction left idle, which
+// releases its locks and discards its writes.
+func TestAPausedTransactionCannotBlockATakeover(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dsn := pgtest.DSN(t)
+
+	// The store sets a bound unless the connection string chooses one.
+	p, err := OpenPostgres(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var setting string
+	err = p.pool.QueryRow(ctx, `SHOW idle_in_transaction_session_timeout`).Scan(&setting)
+	p.Close()
+	if err != nil || setting != "5s" {
+		t.Errorf("idle_in_transaction_session_timeout = %q, %v; want 5s", setting, err)
+	}
+
+	// A short one keeps the test quick.
+	p, err = OpenPostgres(ctx, dsn+"&idle_in_transaction_session_timeout=300ms")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	old, err := p.Lead(ctx, "coord-a", 100*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if err := checkTerm(ctx, tx, old); err != nil {
+		t.Fatalf("checkTerm for a live term: %v", err)
+	}
+	// coord-a stops here, holding the share lock, and never comes back.
+
+	start := time.Now()
+	for {
+		term, err := p.Lead(ctx, "coord-b", long)
+		if err == nil {
+			if term.Epoch != old.Epoch+1 {
+				t.Errorf("new epoch = %d, want %d", term.Epoch, old.Epoch+1)
+			}
+			t.Logf("took over %s after the paused transaction began", time.Since(start).Round(time.Millisecond))
+			break
+		}
+		if !errors.Is(err, ErrNotLeader) {
+			t.Fatalf("Lead: %v", err)
+		}
+		if time.Since(start) > 5*time.Second {
+			t.Fatal("coord-b never took over from a paused transaction")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := tx.Exec(ctx, `SELECT 1`); err == nil {
+		t.Error("the paused transaction was still open after the takeover")
+	}
+}
+
 func TestLeaderTermsRecordEveryTerm(t *testing.T) {
 	p, _ := openPostgres(t)
 	ctx := context.Background()

@@ -58,6 +58,17 @@ func OpenPostgres(ctx context.Context, dsn string) (*Postgres, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse dsn: %w", err)
 	}
+	// A process that stops in the middle of a transaction (paused, cut off,
+	// wedged) cannot end it, and its locks would outlive it: a leader paused
+	// inside a scheduling transaction holds the leader row and blocks every
+	// takeover, and a worker paused inside a heartbeat hides its tasks from
+	// the reaper, which skips locked rows. Every transaction here is a few
+	// statements sent back to back, so the server may end any that sits idle
+	// for as long as the client would have waited for it anyway.
+	if _, set := cfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"]; !set {
+		cfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"] =
+			fmt.Sprintf("%dms", opTimeout.Milliseconds())
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("connect: %w", err)
