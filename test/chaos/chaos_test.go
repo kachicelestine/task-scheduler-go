@@ -585,6 +585,22 @@ func check(t *testing.T, dsn string, c *cluster) {
 	t.Logf("zombie attempts: %d outcomes refused by the fence, %d abandoned on a lost lease, %d abandoned by self-fencing; %d handed back on shutdown",
 		refused, leaseLost, selfFenced, drained)
 	t.Logf("writes refused to a stale leader: %d", staleLeader)
+
+	// Failover time, the part the database can see: from the moment the
+	// previous lease ran out (or was resigned) to the next term. A crashed or
+	// paused leader is waited out first, which adds up to one lease before
+	// this; a follower's campaign interval bounds the rest.
+	var takeovers int
+	var median, worst float64
+	if err := db.QueryRow(ctx, `SELECT count(*),
+			coalesce(percentile_cont(0.5) WITHIN GROUP (ORDER BY ms), 0), coalesce(max(ms), 0)
+		FROM (SELECT extract(epoch FROM leaderless_before)::float8 * 1000 AS ms
+		      FROM v_leader_terms WHERE leaderless_before IS NOT NULL) x`).
+		Scan(&takeovers, &median, &worst); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("failover: %d new terms, each begun %.0f ms (median) and at most %.0f ms after the previous lease ended (lease 1s, campaigns every 333ms)",
+		takeovers, median, worst)
 	t.Logf("tasks: %d completed, %d dead-lettered, %d attempts in all",
 		scalar(`SELECT count(*) FROM tasks WHERE state = 'COMPLETED'`),
 		scalar(`SELECT count(*) FROM tasks WHERE state = 'FAILED'`),

@@ -1,109 +1,113 @@
 -- =============================================================================
--- Distributed Task Scheduler -- demonstration queries
+-- task-scheduler-go: queries over a live cluster
 --
--- Open this file in pgAdmin 4 (Query Tool) against the `scheduler` database
--- and run the blocks one at a time. Each block says what it proves, so it can
--- be walked through in order during a demonstration or written up as-is.
---
--- Run the coordinator with -store postgres and submit some work first:
--- the queries answer questions about data the scheduler has already produced.
+-- Run against the scheduler's database (psql, pgAdmin, any client) while a
+-- cluster is working, or after it has. Each block says what it shows. The
+-- correctness checks at the end are the ones test/chaos runs after its
+-- faults: each must return 0.
 -- =============================================================================
 
 
 -- -----------------------------------------------------------------------------
--- 1. Is there anything in here at all?
---    Proves: the scheduler is writing its state to PostgreSQL, not to memory.
--- -----------------------------------------------------------------------------
-SELECT (SELECT count(*) FROM tasks)       AS tasks,
-       (SELECT count(*) FROM task_events) AS transitions_recorded,
-       (SELECT count(*) FROM workers)     AS workers_registered;
-
-
--- -----------------------------------------------------------------------------
--- 2. Where is all the work right now?
---    Proves: the five task states are real and the system moves work through
---    them. Run it while a batch is in flight and it changes every second.
+-- 1. Where is the work right now?
 -- -----------------------------------------------------------------------------
 SELECT * FROM v_task_summary;
 
 
 -- -----------------------------------------------------------------------------
--- 3. The life of one task, start to finish.
---    Proves: the audit trail. Every transition is recorded in order, with the
---    worker that held it, the algorithm that chose that worker, and the gap
---    since the previous transition.
---
---    Replace the id with any task id from the dashboard.
+-- 2. Who leads, and since when?
+--    expires_at moves forward on every renewal (every lease/3). A row whose
+--    expires_at is in the past means the cluster is between leaders.
 -- -----------------------------------------------------------------------------
-SELECT event_no, from_state, to_state, worker_id, algorithm, detail, since_previous
-FROM   v_task_history
-WHERE  task_id = 'task-000001';
+SELECT holder, epoch, term_began_at, expires_at, expires_at > now() AS live, algorithm
+FROM   leader;
+
+-- The coordinators that have reported in recently, leader or not.
+SELECT id, addr, started_at, last_seen
+FROM   coordinators
+WHERE  last_seen > now() - interval '10 seconds'
+ORDER  BY id;
 
 
 -- -----------------------------------------------------------------------------
--- 4. How evenly did each algorithm spread the work?
---    Proves: THE central claim of the project -- that the three algorithms
---    behave differently. Round-robin should be flat (each worker gets the same
---    number). Least-loaded should NOT be flat: it follows how busy each worker
---    actually is, so a worker that draws short tasks receives more of them.
---
---    Submit an equal batch under each algorithm before running this.
+-- 3. Leadership history: every term, and how long the cluster waited before
+--    each one began. A resigned term is followed by a short wait; a crashed
+--    leader is waited out to the end of its lease first.
+-- -----------------------------------------------------------------------------
+SELECT * FROM v_leader_terms;
+
+
+-- -----------------------------------------------------------------------------
+-- 4. The life of one task, with the fence of each dispatch and the leader
+--    term that made each scheduling decision.
+--    Replace the id with any task id.
+-- -----------------------------------------------------------------------------
+SELECT id AS event_no, coalesce(from_state, '(new)') AS from_state, to_state,
+       worker_id, fence, epoch, detail, at,
+       at - lag(at) OVER (ORDER BY id) AS since_previous
+FROM   task_events
+WHERE  task_id = 'task-000001'
+ORDER  BY id;
+
+
+-- -----------------------------------------------------------------------------
+-- 5. Everything the leader took back: dispatches nobody claimed, and attempts
+--    whose lease ran out (retried or dead-lettered), with the term that did it.
+-- -----------------------------------------------------------------------------
+SELECT * FROM v_recoveries ORDER BY at DESC LIMIT 50;
+
+
+-- -----------------------------------------------------------------------------
+-- 6. Tasks that needed more than one dispatch or attempt, and why.
+--    fence counts dispatches; attempts counts executions begun.
+-- -----------------------------------------------------------------------------
+SELECT id, payload, state, fence AS dispatches, attempts, max_attempts, last_error
+FROM   tasks
+WHERE  fence > 1 OR attempts > 1
+ORDER  BY fence DESC, attempts DESC
+LIMIT  50;
+
+-- Tasks waiting out a backoff before their next attempt.
+SELECT id, attempts, max_attempts, retry_at - now() AS retry_in, last_error
+FROM   tasks
+WHERE  state = 'PENDING' AND retry_at > now()
+ORDER  BY retry_at;
+
+
+-- -----------------------------------------------------------------------------
+-- 7. The dead-letter queue: tasks that used every attempt.
+--    Replay one with POST /tasks/{id}/retry.
+-- -----------------------------------------------------------------------------
+SELECT * FROM v_dead_letters;
+
+
+-- -----------------------------------------------------------------------------
+-- 8. Workers: state (ALIVE, DEAD, LEFT), what each did, and when it was
+--    last heard from.
+-- -----------------------------------------------------------------------------
+SELECT * FROM v_worker_throughput;
+
+-- Work held right now, and how long each lease has left.
+SELECT worker_id, id, state, fence, attempts, lease_expires_at - now() AS lease_left
+FROM   tasks
+WHERE  state IN ('DISPATCHED', 'RUNNING')
+ORDER  BY lease_expires_at;
+
+
+-- -----------------------------------------------------------------------------
+-- 9. How the scheduling algorithms compare: how evenly each spread its work,
+--    and what that cost in waiting time.
 -- -----------------------------------------------------------------------------
 SELECT * FROM v_algorithm_fairness;
-
-
--- -----------------------------------------------------------------------------
--- 5. What did that cost in waiting time?
---    Proves: the trade-off behind the fairness result. avg_wait_seconds is how
---    long a task sat in PENDING before a worker started it; max_wait_seconds is
---    the worst case, which is where round-robin's habit of waiting for one
---    specific worker shows up.
--- -----------------------------------------------------------------------------
 SELECT * FROM v_algorithm_stats;
 
 
 -- -----------------------------------------------------------------------------
--- 6. What did each worker actually do?
---    Proves: the worker pool is real and the registry is live. last_heartbeat
---    advances every five seconds while the coordinator is running -- this is
---    the column Phase 3 will watch to declare a worker dead.
+-- 10. Throughput over time, in ten-second buckets.
 -- -----------------------------------------------------------------------------
-SELECT * FROM v_worker_throughput;
-
-
--- -----------------------------------------------------------------------------
--- 7. Which tasks failed, and why?
---    Proves: failures are first-class, not just missing successes. Submit a
---    task whose payload starts with "fail" to create one.
--- -----------------------------------------------------------------------------
-SELECT id, name, worker_id, algorithm, error, finished_at
-FROM   tasks
-WHERE  state = 'FAILED'
-ORDER  BY finished_at DESC;
-
-
--- -----------------------------------------------------------------------------
--- 8. Did anything survive a crash?
---    Proves: durability and recovery. Kill the coordinator mid-batch (close the
---    window), start it again, and this query lists every task that was rescued.
---    A task that was RUNNING when the process died has no worker behind it any
---    more, so start-up returns it to PENDING and records why.
--- -----------------------------------------------------------------------------
-SELECT task_id, from_state, to_state, at, detail
-FROM   task_events
-WHERE  detail = 'requeued after coordinator restart'
-ORDER  BY at DESC;
-
-
--- -----------------------------------------------------------------------------
--- 9. Throughput over time.
---    Proves: the system's actual rate of work, per ten-second bucket. Useful as
---    a chart in the report -- export the result to CSV from pgAdmin.
--- -----------------------------------------------------------------------------
-SELECT date_trunc('minute', finished_at)
-         + make_interval(secs => floor(EXTRACT(SECOND FROM finished_at) / 10) * 10) AS bucket,
-       count(*)                                  AS finished,
-       count(*) FILTER (WHERE state = 'FAILED')  AS failed
+SELECT date_bin('10 seconds', finished_at, timestamptz '2000-01-01') AS bucket,
+       count(*)                                   AS finished,
+       count(*) FILTER (WHERE state = 'FAILED')   AS dead_lettered
 FROM   tasks
 WHERE  finished_at IS NOT NULL
 GROUP  BY bucket
@@ -111,73 +115,74 @@ ORDER  BY bucket;
 
 
 -- -----------------------------------------------------------------------------
--- 10. The slowest tasks.
---     Proves: per-task timing is retained, so outliers can be investigated
---     rather than guessed at.
--- -----------------------------------------------------------------------------
-SELECT id, name, worker_id, algorithm,
-       round(EXTRACT(EPOCH FROM (started_at  - created_at))::numeric, 3) AS waited_seconds,
-       round(EXTRACT(EPOCH FROM (finished_at - started_at))::numeric, 3) AS ran_seconds
-FROM   tasks
-WHERE  finished_at IS NOT NULL
-ORDER  BY (finished_at - started_at) DESC
-LIMIT  10;
-
-
--- -----------------------------------------------------------------------------
--- 11. Does the ledger really outlive the task?
---     Proves: the deliberate absence of a foreign key on task_events. Delete a
---     task from the dashboard, then run this -- its history is still here, and
---     the last entry says it was deleted.
+-- 11. The ledger outlives the task: task_events has no foreign key to tasks.
+--     Delete a task (DELETE /tasks/{id}) and its history is still here.
 -- -----------------------------------------------------------------------------
 SELECT e.task_id, e.from_state, e.to_state, e.detail, e.at
 FROM   task_events e
 LEFT   JOIN tasks t ON t.id = e.task_id
-WHERE  t.id IS NULL          -- the task no longer exists
-ORDER  BY e.at DESC;
+WHERE  t.id IS NULL
+ORDER  BY e.id DESC
+LIMIT  50;
 
 
--- -----------------------------------------------------------------------------
--- 12. Will the database refuse bad data?
---     Proves: the model is enforced by the schema, not merely by the
---     application. Each of these must fail. Run them one at a time.
--- -----------------------------------------------------------------------------
+-- =============================================================================
+-- Correctness checks. Each counts violations and must return 0.
+-- =============================================================================
+
+-- Every history is one unbroken path: each event starts where the last ended.
+SELECT count(*) AS broken_paths FROM (
+    SELECT from_state, lag(to_state) OVER (PARTITION BY task_id ORDER BY id) AS prev
+    FROM   task_events) e
+WHERE  from_state IS DISTINCT FROM prev;
+
+-- Each dispatch raises the fence by exactly one: 1, 2, 3...
+SELECT count(*) AS fence_gaps FROM (
+    SELECT fence, row_number() OVER (PARTITION BY task_id ORDER BY id) AS n
+    FROM   task_events WHERE to_state = 'DISPATCHED') d
+WHERE  fence <> n;
+
+-- A completion was recorded by the worker its dispatch went to.
+SELECT count(*) AS foreign_completions
+FROM   task_events c
+JOIN   task_events d ON d.task_id = c.task_id AND d.to_state = 'DISPATCHED' AND d.fence = c.fence
+WHERE  c.to_state = 'COMPLETED' AND c.worker_id <> d.worker_id;
+
+-- Leader terms are numbered without gaps and never overlap.
+SELECT count(*) AS epoch_gaps FROM (
+    SELECT epoch, row_number() OVER (ORDER BY epoch) AS n FROM leader_terms) x
+WHERE  epoch <> n;
+
+SELECT count(*) AS overlapping_terms FROM (
+    SELECT began_at, lag(expires_at) OVER (ORDER BY epoch) AS prev_end FROM leader_terms) x
+WHERE  began_at < prev_end;
+
+-- Every scheduling write fell inside the term that made it.
+SELECT count(*) AS writes_outside_their_term
+FROM   task_events e
+JOIN   leader_terms l ON l.epoch = e.epoch
+WHERE  e.at < l.began_at OR e.at >= l.expires_at;
+
+
+-- =============================================================================
+-- The schema refuses bad rows whatever the application does. Each of these
+-- must fail; run them one at a time.
+-- =============================================================================
 -- INSERT INTO tasks (id, seq, name, state) VALUES ('bad', 9001, 'x', 'SLEEPING');
---   -> violates tasks_state_check: SLEEPING is not a state in the lifecycle
+--   -> tasks_state_check: SLEEPING is not a state
 
--- INSERT INTO tasks (id, seq, name, state, worker_id) VALUES ('bad', 9002, 'x', 'PENDING', 'worker-1');
---   -> violates pending_has_no_worker: a queued task has no worker yet
+-- INSERT INTO tasks (id, seq, name, state, lease_expires_at)
+--   VALUES ('bad', 9002, 'x', 'PENDING', now());
+--   -> lease_only_while_held: only a dispatched or running task has a lease
 
--- INSERT INTO tasks (id, seq, name, state, worker_id) VALUES ('bad', 9003, 'x', 'RUNNING', 'ghost');
---   -> violates the foreign key: 'ghost' is not a registered worker
+-- INSERT INTO tasks (id, seq, name, state, lease_expires_at)
+--   VALUES ('bad', 9003, 'x', 'RUNNING', now());
+--   -> held_has_worker: a running task must name its worker
 
--- INSERT INTO workers (id, capacity) VALUES ('w', 0);
---   -> violates workers_capacity_check: a worker with no capacity cannot exist
+-- INSERT INTO tasks (id, seq, name, state, retry_at)
+--   VALUES ('bad', 9004, 'x', 'COMPLETED', now());
+--   -> retry_only_while_pending: only a waiting task has a backoff
 
-
--- -----------------------------------------------------------------------------
--- 13. Cross-check the dashboard's Lab against the database.
---     Proves: the experiments are measuring reality. Every experiment tags its
---     tasks (e2r1-*, e4r1-*, and so on), so the same numbers the Lab reports
---     can be recomputed here in SQL.
---
---     Experiment 2 (round-robin) should be flat; Experiment 3 (least-loaded)
---     should not be.
--- -----------------------------------------------------------------------------
-SELECT split_part(name, '-', 1) AS experiment_run,
-       algorithm,
-       worker_id,
-       count(*) AS tasks
-FROM   tasks
-WHERE  name ~ '^e[0-9]+r[0-9]+-'
-GROUP  BY experiment_run, algorithm, worker_id
-ORDER  BY experiment_run, worker_id;
-
-
--- -----------------------------------------------------------------------------
--- 14. Start again from empty.
---     Clears every table and resets task numbering, for a clean demonstration.
---     Stop the coordinator first.
--- -----------------------------------------------------------------------------
--- TRUNCATE tasks, task_events, workers RESTART IDENTITY CASCADE;
--- ALTER SEQUENCE task_id_seq RESTART WITH 1;
+-- INSERT INTO tasks (id, seq, name, state, attempts, max_attempts)
+--   VALUES ('bad', 9005, 'x', 'PENDING', 4, 3);
+--   -> attempts_within_limit

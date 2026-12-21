@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"errors"
+	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -305,6 +307,97 @@ func TestAPausedTransactionCannotBlockATakeover(t *testing.T) {
 	}
 	if _, err := tx.Exec(ctx, `SELECT 1`); err == nil {
 		t.Error("the paused transaction was still open after the takeover")
+	}
+}
+
+// TestDemoQueriesRun runs every statement in docs/demo-queries.sql over a
+// little real history, so that the walkthrough cannot drift from the schema,
+// and requires each correctness check in it to find nothing wrong.
+func TestDemoQueriesRun(t *testing.T) {
+	p, _ := openPostgres(t)
+	ctx := context.Background()
+
+	// History to query: a completed task, a dead letter, a deleted task.
+	term, err := p.Lead(ctx, "coord-a", long)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.RegisterWorker(ctx, "w1", 4); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, nt := range []NewTask{{Name: "ok"}, {Name: "poison", MaxAttempts: 1}, {Name: "gone"}} {
+		tk, err := p.Create(ctx, nt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, tk.ID)
+	}
+	as := []Assignment{{TaskID: ids[0], WorkerID: "w1"}, {TaskID: ids[1], WorkerID: "w1"}}
+	if _, err := p.Dispatch(ctx, term, as, long); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := p.Claim(ctx, "w1", 4, long)
+	if err != nil || len(claimed) != 2 {
+		t.Fatalf("claimed %d, %v; want 2", len(claimed), err)
+	}
+	for _, c := range claimed {
+		h := Held{TaskID: c.ID, Fence: c.Fence}
+		if c.ID == ids[0] {
+			err = p.Complete(ctx, "w1", h, "done")
+		} else {
+			_, err = p.Fail(ctx, "w1", h, "rejected", Retry{Base: time.Millisecond, Cap: time.Millisecond})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.Delete(ctx, ids[2]); err != nil {
+		t.Fatal(err)
+	}
+
+	b, err := os.ReadFile("../../docs/demo-queries.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var script strings.Builder
+	for line := range strings.Lines(string(b)) {
+		if i := strings.Index(line, "--"); i >= 0 {
+			line = line[:i] + "\n"
+		}
+		script.WriteString(line)
+	}
+	ran := 0
+	for stmt := range strings.SplitSeq(script.String(), ";") {
+		if stmt = strings.TrimSpace(stmt); stmt == "" {
+			continue
+		}
+		ran++
+		rows, err := p.pool.Query(ctx, stmt)
+		if err != nil {
+			t.Errorf("%s\n%v", stmt, err)
+			continue
+		}
+		var first []any
+		for rows.Next() {
+			if first == nil {
+				first, _ = rows.Values()
+			}
+		}
+		if err := rows.Err(); err != nil {
+			t.Errorf("%s\n%v", stmt, err)
+			continue
+		}
+		// A correctness check is one count, named for what it counts.
+		if strings.HasPrefix(stmt, "SELECT count(*) AS") {
+			name := rows.FieldDescriptions()[0].Name
+			if n, ok := first[0].(int64); !ok || n != 0 {
+				t.Errorf("%s = %v, want 0", name, first[0])
+			}
+		}
+	}
+	if ran < 20 {
+		t.Errorf("ran %d statements; the file has more than that", ran)
 	}
 }
 
